@@ -1,5 +1,7 @@
 package com.ex2.launcher;
 
+import static com.ex2.launcher.Logic.tr;
+
 import android.app.Activity;
 import android.app.ActivityManager;
 import android.app.ActivityOptions;
@@ -23,7 +25,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.util.List;
 
 /**
- * Docks Google Maps on the left via Android's own docked stack (same method as Duo Lite); EX2 Home is the right panel.
+ * Docks the map app (Google Maps unless the user chose another) on the left via Android's own docked stack (same method as Duo Lite); EX2 Home is the right panel.
  * The pane normally shows Maps; a music app's task can be stacked on top of it inside the same docked stack.
  * No VirtualDisplay. Guards: pref kill switch, crash flag, SystemUI pid watchdog (re-docks; 3 restarts in a row disable), 2-strike auto-disable.
  */
@@ -34,8 +36,6 @@ final class SplitHome {
     private static final String K_TRIPS = "split_trips", K_TRIP_AT = "split_trip_at", K_WHY = "split_why";
     private static final String K_DOCKED = "docked"; // this app made the split that may still be up
     private static final String K_MUSIC = "split_music"; // music app last put in the pane: the split is ours with it alone too
-    static final String MAPS_CAR = "app.morphe.android.apps.maps.automotive";
-    private static final String MAPS_STD = "com.google.android.apps.maps";
     private static final String SYSUI = "com.android.systemui";
     private static final int TYPE_DOCK_DIVIDER = 2034;
 
@@ -80,24 +80,29 @@ final class SplitHome {
             if (Logic.disableAfter(f)) {
                 why("start");
                 p.edit().putBoolean(K_DISABLED, true).commit();
-                try { Toast.makeText(a, "ปิดการแบ่งจออัตโนมัติ", Toast.LENGTH_LONG).show(); } catch (Throwable ignored) { }
+                try { Toast.makeText(a, tr("ปิดการแบ่งจออัตโนมัติ", "Automatic split screen is now off"), Toast.LENGTH_LONG).show(); } catch (Throwable ignored) { }
             }
         }
         mapsIntent(); // sets mapsPkg so an early undock() can recognise our split
     }
 
-    /** Launch intent for Maps (also sets mapsPkg), or null if none is installed. */
+    /** Launch intent for the map app (also sets mapsPkg), or null if there is none or it cannot be split. */
     private Intent mapsIntent() {
         try {
-            Intent in = new Intent(Intent.ACTION_MAIN).setComponent(
-                    ComponentName.unflattenFromString(MAPS_CAR + "/com.google.android.maps.MapsActivity"));
-            if (act.getPackageManager().resolveActivity(in, 0) == null) {
-                in = act.getPackageManager().getLaunchIntentForPackage(MAPS_STD);
-                if (in == null || in.getComponent() == null) return null;
-            }
+            Intent in = Apps.mapIntent(act);
+            if (in == null || in.getComponent() == null || !Apps.dockable(act, in)) return null;
             mapsPkg = in.getComponent().getPackageName();
             return in;
         } catch (Throwable t) { Log.w(TAG, "mapsIntent", t); return null; }
+    }
+    /** The user chose another map app: take the old one out of the pane. The caller docks again. */
+    void mapChanged() {
+        abort(); // while mapsPkg still names the old app
+        SharedPreferences.Editor e = prefs.edit().putInt(K_FAIL, 0);
+        if ("fail".equals(prefs.getString(K_WHY, null))) e.putBoolean(K_DISABLED, false).remove(K_WHY); // the old app could not be docked, this one may
+        e.commit();
+        mapsIntent();
+        changed();
     }
 
     private int resPx(String name, int def) {
@@ -530,7 +535,7 @@ final class SplitHome {
                 if (Logic.disableAfterTrips(n)) {
                     why("sysui");
                     undock(true);
-                    try { Toast.makeText(act, "ระบบสะดุด ปิดการแบ่งจอแล้ว", Toast.LENGTH_LONG).show(); } catch (Throwable ignored) { }
+                    try { Toast.makeText(act, tr("ระบบสะดุด ปิดการแบ่งจอแล้ว", "The car's system had a problem. Split screen is now off."), Toast.LENGTH_LONG).show(); } catch (Throwable ignored) { }
                     return;
                 }
                 busy = false; // abort a dock in progress too

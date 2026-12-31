@@ -18,11 +18,11 @@ final class VehicleProps {
         IPK = 0x2140A258, IPK_DISPLAY = 0x11600208, // cluster speed; the car wrapper delivers IPK events as IPK_DISPLAY
         CHG_CONN = 0x2140A143, CHG_STS = 0x2140A144, CHG_PLUG = 0x2140A6B0,
         AC_PWR = 0x2140A6B3, DC_PWR = 0x2140A6B4, AC_VAL = 0x2140A6D8,
-        DCHA_I = 0x2160B055, DCHA_V = 0x2160B056, CHG_RATE = 0x1160030C;
+        DCHA_I = 0x2160B055, DCHA_V = 0x2160B056, CHG_LEFT = 0x2140A6B6;
     private static final int[] LIVE_IDS = {SPEED, GEAR, GEAR2, GEAR3,
-        REGEN, MODE, CHG_CONN, CHG_STS, CHG_PLUG, AC_PWR, DC_PWR, AC_VAL, DCHA_I, DCHA_V, CHG_RATE};
+        REGEN, MODE, CHG_CONN, CHG_STS, CHG_PLUG, AC_PWR, DC_PWR, AC_VAL, DCHA_I, DCHA_V, CHG_LEFT};
     private static final String TAG = "Ex2Home";
-    private static final long RETRY_MIN_MS = 5000, RETRY_MAX_MS = 30000, POLL_MS = 3000, LOG_MS = 5000, PUB_MIN_MS = 100;
+    private static final long RETRY_MIN_MS = 5000, RETRY_MAX_MS = 30000, POLL_MS = 3000, LOG_MS = 60000, PUB_MIN_MS = 100;
 
     interface Cb { void onProp(int id, Number value); void onLive(Logic.Live l); } // main thread
 
@@ -38,6 +38,7 @@ final class VehicleProps {
     private final AtomicBoolean pubPending = new AtomicBoolean();
     private static final Logic.Fresh packKw = new Logic.Fresh(), acKw = new Logic.Fresh(), dcKw = new Logic.Fresh(); // main thread only; static: must outlive a restart of the screen
     private volatile long lastPub;
+    private Logic.Live shown; // main thread only; a new page has a new VehicleProps
     private final ConcurrentHashMap<Integer, Float> posted = new ConcurrentHashMap<>(); // last SOC/RANGE sent to the UI
     private final Logic.SpeedPick speedPick = new Logic.SpeedPick(); // main thread only
     private volatile float ipk = Float.NaN, shownSpd = Float.NaN;
@@ -169,22 +170,24 @@ final class VehicleProps {
     private void poll(Object m) {
         long lastLog = 0;
         while (!stopped) {
-            StringBuilder sb = new StringBuilder("raw");
+            long now = SystemClock.uptimeMillis();
+            StringBuilder sb = lastLog == 0 || now - lastLog >= LOG_MS ? new StringBuilder("raw") : null;
             for (int id : LIVE_IDS) {
                 float x = readRaw(m, id);
                 if (!Float.isNaN(x)) cache.put(id, x);
-                sb.append(" 0x").append(Integer.toHexString(id)).append('=').append(x);
+                if (sb != null) sb.append(" 0x").append(Integer.toHexString(id)).append('=').append(x);
             }
             for (int id : new int[] {SOC, RANGE}) { // ON_CHANGE events alone can go stale: re-read, post only changes
                 float x = readRaw(m, id);
                 Float old = posted.get(id);
                 if (!Float.isNaN(x) && (old == null || old != x)) post(id, x);
             }
-            long now = SystemClock.uptimeMillis();
-            sb.append(modes.pollPower());
-            sb.append(" ipk=").append(ipk).append(" perf=").append(f(SPEED))
-                .append(" shown=").append(shownSpd).append(" range=").append(posted.get(RANGE)).append(" soc=").append(posted.get(SOC));
-            if (now - lastLog >= LOG_MS) { lastLog = now; Log.i("Ex2Launcher", sb.toString()); }
+            modes.pollPower(sb);
+            if (sb != null) {
+                lastLog = now;
+                Log.i("Ex2Launcher", sb.append(" ipk=").append(ipk).append(" perf=").append(f(SPEED)).append(" shown=").append(shownSpd)
+                        .append(" range=").append(posted.get(RANGE)).append(" soc=").append(posted.get(SOC)).toString());
+            }
             requestLive();
             try { Thread.sleep(POLL_MS); } catch (InterruptedException e) { return; }
         }
@@ -215,11 +218,12 @@ final class VehicleProps {
         l.speed = shownSpd = speedPick.shown(Math.abs(spd), Math.abs(cluster));
         l.mode = modes.has(false) ? modes.get(false) : -1; // -1 = no segment selected rather than a wrong one
         l.regen = modes.has(true) ? modes.get(true) : Logic.levelIndex(f(REGEN));
-        float wi = modes.pw(CarModes.P_WI);
         l.charge = Logic.charge(acKw.of(nzOr(f(AC_PWR), modes.pw(CarModes.P_AC)), driving),
                 dcKw.of(nzOr(f(DC_PWR), nzOr(modes.pw(CarModes.P_DC), modes.pw(CarModes.P_DC2))), driving),
-                f(DCHA_I), nzOr(f(AC_VAL), wi > 0f ? wi : Float.NaN), f(CHG_RATE), Float.NaN, l.gear, spd,
+                f(DCHA_I), f(DCHA_V), f(AC_VAL), f(CHG_LEFT), l.gear, spd,
                 packKw.of(Logic.netKw(modes.pw(CarModes.P_DIS), modes.pw(CarModes.P_CHG)), driving));
+        if (l.same(shown)) return; // the car sends about 25 values a second, most change nothing on the page
+        shown = l;
         cb.onLive(l);
     }
 

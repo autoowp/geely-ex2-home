@@ -22,7 +22,8 @@ final class SignalView extends View {
     void setLevel(int l) { if (l != level) { level = l; invalidate(); } }
 
     @Override protected void onDraw(Canvas c) {
-        float w = getWidth(), h = getHeight(), u = w / 7f; // 4 bars + 3 gaps, or stroke width
+        float w = getWidth(), h = getHeight(), u = w / 7f; // 4 bars + 3 gaps
+        float f = h / 8f, y = h - f; // fan: a dot 2 wide, then gap and arc 1 wide each, three times
         if (fan && level == Logic.WIFI_HOTSPOT) {
             p.setColor(pal.text);
             p.setStyle(Paint.Style.FILL);
@@ -36,10 +37,10 @@ final class SignalView extends View {
             p.setColor(i < level ? pal.text : pal.text3);
             p.setStyle(fan && i > 0 ? Paint.Style.STROKE : Paint.Style.FILL);
             if (!fan) c.drawRoundRect(2 * u * i, h * (3 - i) / 5f, 2 * u * i + u, h, u / 3, u / 3, p);
-            else if (i == 0) c.drawCircle(w / 2, h - u * 0.8f, u * 0.8f, p);
+            else if (i == 0) c.drawCircle(w / 2, y, f, p);
             else {
-                float r = (h - u * 1.4f) * i / 3f, y = h - u * 0.8f;
-                p.setStrokeWidth(u * 0.75f);
+                float r = (2 * i + 0.5f) * f;
+                p.setStrokeWidth(f);
                 c.drawArc(w / 2 - r, y - r, w / 2 + r, y + r, 225, 90, false, p);
             }
         }

@@ -1,5 +1,7 @@
 package com.ex2.launcher;
 
+import static com.ex2.launcher.Logic.tr;
+
 import android.bluetooth.BluetoothAdapter;
 import android.content.ComponentName;
 import android.content.Context;
@@ -30,15 +32,6 @@ import java.util.Map;
 /** Follows the active MediaSession; UI-agnostic. All calls on the main thread. */
 final class MediaHub {
     private static final String TAG = "Ex2Home";
-    static final String YTM = Logic.YTM_PKG;
-
-    /** The installed YouTube (video) app, or null. */
-    static String youtube(Context c) {
-        for (String p : new String[] {Logic.YT_PKG, "com.google.android.youtube"})
-            if (c.getPackageManager().getLaunchIntentForPackage(p) != null) return p;
-        return null;
-    }
-
     interface Listener { void onChanged(); void onTick(); }
 
     private static final Object PICK = new Object(); // handler token of pending source-switch steps
@@ -54,6 +47,8 @@ final class MediaHub {
     private final Handler h = new Handler(Looper.getMainLooper());
     private MediaSessionManager msm;
     private MediaController cur;
+    private MediaMetadata meta; // of cur. Kept: getMetadata() is a binder call that copies the cover every time
+    private Bitmap artSrc, artSmall; // meta's cover and the size we show
     private List<MediaController> all;
     private String lastPicked;
     private boolean btMissing; // picked BT with no phone connected: the card says so instead of the old source
@@ -74,7 +69,7 @@ final class MediaHub {
 
     private final MediaSessionManager.OnActiveSessionsChangedListener sessions = this::refresh;
     private final MediaController.Callback cb = new MediaController.Callback() {
-        @Override public void onMetadataChanged(MediaMetadata m) { aUpd = SystemClock.elapsedRealtime(); schedule(); changed(); }
+        @Override public void onMetadataChanged(MediaMetadata m) { meta = m; aUpd = SystemClock.elapsedRealtime(); schedule(); changed(); }
         @Override public void onPlaybackStateChanged(PlaybackState s) { aUpd = SystemClock.elapsedRealtime(); schedule(); changed(); }
         @Override public void onQueueChanged(List<MediaSession.QueueItem> q) { queue = q; changed(); }
         @Override public void onQueueTitleChanged(CharSequence t) { queueTitle = t; changed(); }
@@ -173,7 +168,7 @@ final class MediaHub {
         if (exWas) exPlayed = SystemClock.elapsedRealtime();
         try { if (ex != null) ex.stop(); } catch (Throwable ignored) { }
         if (mock != null) mock.release();
-        cur = null; all = null; ex = null; mock = null; artUri = null;
+        cur = null; meta = null; artSrc = artSmall = null; all = null; ex = null; mock = null; artUri = null;
     }
 
     private void reload() {
@@ -221,7 +216,7 @@ final class MediaHub {
                     at[i] = playedAt(pkg[i]);
                     if (!Logic.projectionApp(pkg[i])) continue;
                     if (at[i] == 0) at[i] = -1; // never heard in this process: not a fallback
-                    title[i] = text(c, MediaMetadata.METADATA_KEY_TITLE);
+                    title[i] = text(c.getMetadata(), MediaMetadata.METADATA_KEY_TITLE);
                 }
                 int i = ex == null ? -1 : Logic.projectionSession(ex.pkg(), ex.title(), pkg, title, on);
                 projected = i >= 0;
@@ -233,12 +228,14 @@ final class MediaHub {
                 try { if (cur != null) cur.unregisterCallback(cb); } catch (Throwable ignored) { }
                 cur = pick;
                 if (cur != null) cur.registerCallback(cb, h);
+                meta = cur == null ? null : cur.getMetadata();
                 loadQueue();
             }
         } catch (Throwable t) {
             Log.w(TAG, "refresh", t);
             try { if (cur != null) cur.unregisterCallback(cb); } catch (Throwable ignored) { }
             cur = null;
+            meta = null;
             projected = false;
             loadQueue();
         }
@@ -285,28 +282,28 @@ final class MediaHub {
         catch (Throwable t) { return false; }
     }
     boolean playing() { return exMode() ? ex.playing() : aPlaying(); }
-    private String text(String key) { return text(cur, key); }
-    private static String text(MediaController mc, String key) {
-        try { MediaMetadata m = mc == null ? null : mc.getMetadata(); CharSequence c = m == null ? null : m.getText(key); return c == null || c.length() == 0 ? null : c.toString(); }
+    private String text(String key) { return text(meta, key); }
+    private static String text(MediaMetadata m, String key) {
+        try { CharSequence c = m == null ? null : m.getText(key); return c == null || c.length() == 0 ? null : c.toString(); }
         catch (Throwable t) { return null; }
     }
     /** Radio: frequency number only (unit via freqUnit()). */
     String title() {
-        if (btMissing()) return "ไม่ได้เชื่อมต่อ";
+        if (btMissing()) return tr("ไม่ได้เชื่อมต่อ", "Not connected");
         if (exMode()) return ex.radio() ? Logic.fmtFreq(ex.freq(), ex.source()) : ex.title() != null ? ex.title() : "--";
         String t = text(MediaMetadata.METADATA_KEY_TITLE);
         return t != null ? t : "--";
     }
     String freqUnit() { return exMode() ? Logic.freqUnit(ex.source()) : ""; }
     String subtitle() {
-        if (btMissing()) return "เชื่อมต่อโทรศัพท์กับรถผ่าน Bluetooth";
+        if (btMissing()) return tr("เชื่อมต่อโทรศัพท์กับรถผ่าน Bluetooth", "Connect your phone to the car with Bluetooth");
         if (exMode()) {
             if (ex.radio()) return ex.radioName() != null ? ex.radioName() : ex.title() != null ? ex.title() : Logic.label(ex.source());
             String a = ex.artist(), b = ex.album();
             if (a != null && b != null) return a + " · " + b;
             return a != null ? a : b != null ? b : "--";
         }
-        if (denied && cur == null) return "ไม่มีสิทธิ์อ่านสื่อ";
+        if (denied && cur == null) return tr("ไม่มีสิทธิ์อ่านสื่อ", "No permission to read media");
         String a = text(MediaMetadata.METADATA_KEY_ARTIST), b = text(MediaMetadata.METADATA_KEY_ALBUM);
         if (a != null && b != null) return a + " · " + b;
         return a != null ? a : b != null ? b : "--";
@@ -314,7 +311,7 @@ final class MediaHub {
     Bitmap art() {
         if (exMode()) return null;
         try {
-            MediaMetadata m = cur == null ? null : cur.getMetadata();
+            MediaMetadata m = meta;
             if (m == null) return null;
             Bitmap b = m.getBitmap(MediaMetadata.METADATA_KEY_ART);
             if (b == null) b = m.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
@@ -324,11 +321,14 @@ final class MediaHub {
                 if (u == null) u = text(MediaMetadata.METADATA_KEY_ALBUM_ART_URI);
                 return fileArt(u);
             }
-            if (b != null && (b.getWidth() > 512 || b.getHeight() > 512)) {
+            if (b == artSrc) return artSmall;
+            Bitmap small = b;
+            if (b.getWidth() > 512 || b.getHeight() > 512) {
                 float f = 288f / Math.max(b.getWidth(), b.getHeight());
-                b = Bitmap.createScaledBitmap(b, Math.max(1, Math.round(b.getWidth() * f)), Math.max(1, Math.round(b.getHeight() * f)), true);
+                small = Bitmap.createScaledBitmap(b, Math.max(1, Math.round(b.getWidth() * f)), Math.max(1, Math.round(b.getHeight() * f)), true);
             }
-            return b;
+            artSrc = b; // last: a failed copy must not leave the old cover
+            return artSmall = small;
         } catch (Throwable t) { return null; }
     }
     /** Art given as a file Uri (Android Auto): null until decoded off the main thread. */
@@ -368,7 +368,7 @@ final class MediaHub {
     }
     long duration() {
         if (exMode()) return Logic.PROJECTION_ADAPTER.equals(ex.pkg()) ? 0 : ex.duration(); // adapter: seconds, no progress
-        try { MediaMetadata m = cur == null ? null : cur.getMetadata(); return m == null ? 0 : m.getLong(MediaMetadata.METADATA_KEY_DURATION); }
+        try { MediaMetadata m = meta; return m == null ? 0 : m.getLong(MediaMetadata.METADATA_KEY_DURATION); }
         catch (Throwable t) { return 0; }
     }
     long position() {
@@ -422,7 +422,8 @@ final class MediaHub {
             case "dab": return "com.flyme.auto.localmusic.radio";
             case "bt": return "com.flyme.auto.localmusic.bluetooth";
             case "usb": return "com.flyme.auto.localmusic.usb";
-            default: return YTM;
+            case "yt": return Logic.video;
+            default: return Logic.music;
         }
     }
 
@@ -438,6 +439,7 @@ final class MediaHub {
             openBtSettings(); // the car's device list, to pick a phone
             return;
         }
+        if (("ytm".equals(key) || "yt".equals(key)) && appFor(key) == null) { ask(key); return; }
         lastPicked = key;
         if (sim) { Log.i(TAG, "sim pick " + key + " (mock stays BT)"); changed(); return; }
         int type = Logic.ecarxType(key);
@@ -445,7 +447,7 @@ final class MediaHub {
         if (type < 0) {
             try { if (ex != null && ex.playing() && !Logic.PROJECTION_ADAPTER.equals(ex.pkg())) ex.transport(0); } catch (Throwable t) { Log.w(TAG, "ecarx pause", t); }
             if ("yt".equals(key)) pickYoutube();
-            else { played(YTM); pickYtm(); }
+            else { played(Logic.music); pickYtm(); }
         } else {
             pauseApps();
             exPlayed = SystemClock.elapsedRealtime();
@@ -479,7 +481,7 @@ final class MediaHub {
         Intent vr = new Intent("ecarx.intent.action.ECARX_VR_APP_OPEN", Uri.parse("ecarx://vr.com/蓝牙设置")).addCategory(Intent.CATEGORY_DEFAULT);
         if (LauncherActivity.start(ctx, vr, "Bluetooth")) return;
         if (LauncherActivity.start(ctx, new Intent("android.settings.BLUETOOTH_SETTINGS"), "Bluetooth")) return;
-        LauncherActivity.openPkg(ctx, "com.flyme.auto.settings", "การตั้งค่ารถ");
+        LauncherActivity.openPkg(ctx, "com.flyme.auto.settings", tr("การตั้งค่ารถ", "Car settings"));
     }
 
     /** The official way (what Flyme SystemUI does): open the source's own app. start() undocks and re-docks our split. */
@@ -502,7 +504,7 @@ final class MediaHub {
         for (MediaController c : all) {
             try {
                 String k = Logic.sourceForPackage(c.getPackageName(), null);
-                if (isPlaying(c) && ("ytm".equals(k) || "yt".equals(k))) // YouTube / YT Music only: never calls, nav voice or CarPlay
+                if (isPlaying(c) && ("ytm".equals(k) || "yt".equals(k) || Logic.ownInfo(c.getPackageName()))) // music and video apps only: never calls, nav voice or CarPlay
                     c.getTransportControls().pause();
             } catch (Throwable t) { Log.w(TAG, "pause app", t); }
         }
@@ -515,12 +517,12 @@ final class MediaHub {
         browser = null;
     }
     private MediaController session(String pkg) {
-        if (all != null) for (MediaController c : all) if (pkg.equals(c.getPackageName())) return c;
+        if (all != null) for (MediaController c : all) if (c.getPackageName().equals(pkg)) return c;
         return null;
     }
     private void failed() {
         Log.w(TAG, "pick failed " + lastPicked);
-        try { Toast.makeText(ctx, "เปิดในพื้นหลังไม่ได้ กดเปิดแอป", Toast.LENGTH_SHORT).show(); } catch (Throwable ignored) { }
+        try { Toast.makeText(ctx, tr("เปิดในพื้นหลังไม่ได้ กดเปิดแอป", "Could not start in the background. Tap Open app."), Toast.LENGTH_SHORT).show(); } catch (Throwable ignored) { }
     }
 
     private void pickEcarx(String key, String pkg, int type) {
@@ -555,8 +557,7 @@ final class MediaHub {
 
     /** Resume its session if there is one, else open the app fullscreen. Audio focus pauses the other one. */
     private void pickYoutube() {
-        String p = youtube(ctx);
-        if (p == null) return;
+        String p = Logic.video;
         played(p);
         MediaController c = session(p);
         Log.i(TAG, "yt: " + (c != null ? "session play" : "open app"));
@@ -565,7 +566,7 @@ final class MediaHub {
     }
 
     private void pickYtm() {
-        MediaController yt = session(YTM);
+        MediaController yt = session(Logic.music);
         if (yt != null) {
             Log.i(TAG, "ytm: session play");
             try { yt.getTransportControls().play(); } catch (Throwable t) { Log.w(TAG, "ytm play", t); }
@@ -579,7 +580,7 @@ final class MediaHub {
     private boolean browseYtm() {
         try {
             List<ResolveInfo> l = ctx.getPackageManager()
-                    .queryIntentServices(new Intent("android.media.browse.MediaBrowserService").setPackage(YTM), 0);
+                    .queryIntentServices(new Intent("android.media.browse.MediaBrowserService").setPackage(Logic.music), 0);
             if (l == null || l.isEmpty()) { Log.i(TAG, "ytm: no browser service"); return false; }
             ComponentName cn = new ComponentName(l.get(0).serviceInfo.packageName, l.get(0).serviceInfo.name);
             browser = new MediaBrowser(ctx, cn, new MediaBrowser.ConnectionCallback() {
@@ -603,7 +604,7 @@ final class MediaHub {
     }
 
     private void verifyYtm() {
-        boolean ok = isPlaying(session(YTM));
+        boolean ok = isPlaying(session(Logic.music));
         Log.i(TAG, "ytm verify ok=" + ok);
         if (!ok && browser != null && !browser.isConnected()) { // connect hung: fall back once
             closeBrowser();
@@ -619,9 +620,14 @@ final class MediaHub {
         Log.i(TAG, "ytm: send MEDIA_PLAY button");
         try {
             for (int action : new int[] {KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP})
-                ctx.sendOrderedBroadcast(new Intent(Intent.ACTION_MEDIA_BUTTON).setPackage(YTM)
+                ctx.sendOrderedBroadcast(new Intent(Intent.ACTION_MEDIA_BUTTON).setPackage(Logic.music)
                         .putExtra(Intent.EXTRA_KEY_EVENT, new KeyEvent(action, KeyEvent.KEYCODE_MEDIA_PLAY)), null);
         } catch (Throwable t) { Log.w(TAG, "ytm button", t); }
+    }
+
+    /** No music / video app found: let the user choose one, then play it. */
+    private void ask(String key) {
+        if (ctx instanceof LauncherActivity) ((LauncherActivity) ctx).openPicker("yt".equals(key) ? Apps.VIDEO : Apps.MUSIC, () -> pick(key));
     }
 
     /** "Open app" / rail music button. */
@@ -634,8 +640,8 @@ final class MediaHub {
             }
             return;
         }
-        String p = ("other".equals(k) || "car".equals(k)) && pkg() != null ? pkg() : "yt".equals(k) ? youtube(ctx) : appFor(k);
-        if (p == null) return;
+        String p = ("other".equals(k) || "car".equals(k)) && pkg() != null ? pkg() : appFor(k);
+        if (p == null) { ask(k); return; }
         LauncherActivity.openPkg(ctx, p);
     }
 }

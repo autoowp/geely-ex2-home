@@ -8,12 +8,15 @@ import android.os.ParcelFileDescriptor;
 import java.io.File;
 import java.io.FileNotFoundException;
 
-/** Read-only: the current album/video art of the two bridged apps (content://AUTHORITY/yt|ytm/n), for the car's bottom bar. */
+/** Read-only: the current album/video art of the bridged apps (content://AUTHORITY/app number/n), for the car's bottom bar. */
 public class ArtProvider extends ContentProvider {
     static final String AUTHORITY = "com.ex2.launcher.art";
 
-    /** Fixed names only: nothing from the Uri reaches the path. */
-    static String file(String app) { return "yt".equals(app) ? "art_yt.jpg" : "art_ytm.jpg"; }
+    /** A number only: no other text from the Uri reaches the path. */
+    static String file(String app) throws FileNotFoundException {
+        try { return "art_" + Integer.parseInt(app) + ".jpg"; }
+        catch (NumberFormatException e) { throw new FileNotFoundException(); }
+    }
 
     @Override public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
         return ParcelFileDescriptor.open(new File(getContext().getCacheDir(), file(uri.getPathSegments().isEmpty() ? null : uri.getPathSegments().get(0))), ParcelFileDescriptor.MODE_READ_ONLY);

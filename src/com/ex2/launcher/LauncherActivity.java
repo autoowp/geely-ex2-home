@@ -1,5 +1,7 @@
 package com.ex2.launcher;
 
+import static com.ex2.launcher.Logic.tr;
+
 import android.animation.Animator;
 import android.animation.ObjectAnimator;
 import android.animation.PropertyValuesHolder;
@@ -14,15 +16,18 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.ServiceConnection;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.ColorMatrix;
 import android.graphics.ColorMatrixColorFilter;
 import android.graphics.Outline;
 import android.graphics.Typeface;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -55,6 +60,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -65,14 +71,12 @@ import java.util.Set;
 /** EX2 Home: plain native-View launcher page (no embedding, no HOME category). Panel mirrors mockup/home-v7.html. */
 public class LauncherActivity extends Activity {
     private static final String TAG = "Ex2Home";
-    private static final String MAPS_CAR = "app.morphe.android.apps.maps.automotive";
-    private static final String MAPS_STD = "com.google.android.apps.maps";
     private static final String CAR_SETTINGS = "com.flyme.auto.settings";
     private static final String[] SRC_KEYS = {"fm", "bt", "usb", "ytm", "yt"};
     private static final String[] GEARS = {"P", "R", "N", "D"};
     // placeholder names (v7 MODES / REGENS): verify on the car
-    private static final String[] MODES = {"Eco", "Comfort", "Sport"}, REGENS = {"ต่ำ", "กลาง", "สูง"};
-    private static final String[] THEME_KEYS = {"auto", "day", "night"}, RAIL_KEYS = {"right", "left"};
+    private static final String[] MODES = {"Eco", "Comfort", "Sport"};
+    private static final String[] THEME_KEYS = {"auto", "day", "night"}, RAIL_KEYS = {"right", "left"}, LANG_KEYS = {"auto", "th", "en"};
 
     private float dens;
     private Typeface numBold, numMed, medium;
@@ -189,6 +193,7 @@ public class LauncherActivity extends Activity {
     }
     private static void setBar(LinearLayout b, float pct) {
         pct = Math.max(0, Math.min(100, pct));
+        if (((LinearLayout.LayoutParams) b.getChildAt(0).getLayoutParams()).weight == pct) return;
         ((LinearLayout.LayoutParams) b.getChildAt(0).getLayoutParams()).weight = pct;
         ((LinearLayout.LayoutParams) b.getChildAt(1).getLayoutParams()).weight = 100 - pct;
         b.requestLayout();
@@ -353,15 +358,29 @@ public class LauncherActivity extends Activity {
     }
     /** Flyme-style "app not found" with the app name (label if known, else package / component). */
     static void notFound(Context c, String name) {
-        String msg = "ไม่พบแอปพลิเคชัน " + name;
+        String msg = tr("ไม่พบแอปพลิเคชัน ", "App not found: ") + name;
         Log.w(TAG, msg);
         if (c instanceof LauncherActivity) ((LauncherActivity) c).say(msg);
         else try { Toast.makeText(c, msg, Toast.LENGTH_SHORT).show(); } catch (Throwable ignored) { }
     }
+    /** The name under its icon. The system gives it in the car's language: ask the app itself when we show the other one. */
+    private static String label(Context c, ResolveInfo ri) {
+        ActivityInfo a = ri.activityInfo;
+        int id = a.labelRes != 0 ? a.labelRes : a.applicationInfo.labelRes;
+        java.util.Locale want = new java.util.Locale(Logic.en ? "en" : "th");
+        if (id != 0 && !want.getLanguage().equals(c.getResources().getConfiguration().getLocales().get(0).getLanguage())) try {
+            Configuration cfg = new Configuration();
+            cfg.setLocale(want);
+            return c.createPackageContext(a.packageName, 0).createConfigurationContext(cfg).getString(id);
+        } catch (Throwable t) { Log.w(TAG, "label " + a.packageName, t); }
+        return String.valueOf(ri.loadLabel(c.getPackageManager()));
+    }
     static String appName(Context c, String pkg) {
         try {
             PackageManager pm = c.getPackageManager();
-            return String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)));
+            Intent i = pm.getLaunchIntentForPackage(pkg);
+            ResolveInfo ri = i == null ? null : pm.resolveActivity(i, 0);
+            return String.valueOf(ri != null ? label(c, ri) : pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0))); // the name under its icon
         } catch (Throwable t) { return pkg; }
     }
     static boolean openPkg(Context c, String pkg) { return openPkg(c, pkg, null); }
@@ -385,25 +404,23 @@ public class LauncherActivity extends Activity {
             for (ResolveInfo ri : getPackageManager().queryIntentActivities(
                     new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)) {
                 if (getPackageName().equals(ri.activityInfo.packageName)) continue;
-                openComponent(ri.activityInfo.packageName + "/" + ri.activityInfo.name, "หน้าหลักเดิม");
+                openComponent(ri.activityInfo.packageName + "/" + ri.activityInfo.name, tr("หน้าหลักเดิม", "Original home"));
                 return;
             }
         } catch (Throwable t) { Log.w(TAG, "other home", t); }
-        notFound(this, "หน้าหลักเดิม");
-    }
-    private boolean installed(String pkg) {
-        try { getPackageManager().getPackageInfo(pkg, 0); return true; } catch (Throwable t) { return false; }
+        notFound(this, tr("หน้าหลักเดิม", "Original home"));
     }
     private void openMaps() {
-        if (installed(MAPS_CAR)) openComponent(MAPS_CAR + "/com.google.android.maps.MapsActivity", "Google Maps");
-        else openPkg(this, MAPS_STD, "Google Maps");
+        Intent i = Apps.mapIntent(this);
+        if (i == null) openPicker(Apps.MAP, null);
+        else if (!start(this, i, Apps.name(this, Apps.MAP))) notFound(this, Apps.name(this, Apps.MAP));
     }
 
     // ---------- rail music / maps ----------
     /** Package the rail music button may put in the pane, or null = open it as before. SIM: set by the tester. */
     private String paneMusic() {
         if (sim) return prefs.getString("sim_music_pkg", null);
-        return hub != null && "ytm".equals(hub.source()) ? MediaHub.YTM : null;
+        return hub != null && "ytm".equals(hub.source()) ? Logic.music : null;
     }
     private void openMusicFull() {
         if (sim && paneMusic() != null) openPkg(this, paneMusic());
@@ -463,9 +480,8 @@ public class LauncherActivity extends Activity {
     };
 
     private void addCpButton(LinearLayout rail, int k) {
-        Drawable d;
-        try { d = getPackageManager().getApplicationIcon(CP_PKG[k]); }
-        catch (Throwable t) {
+        Drawable d = freshIcon(CP_PKG[k]);
+        if (d == null) {
             if (!sim) return; // not installed: no button
             d = getPackageManager().getDefaultActivityIcon(); // SIM: keep the grey button for layout / not-found testing
         }
@@ -483,7 +499,7 @@ public class LauncherActivity extends Activity {
         b.setContentDescription(CP_LABEL[k].replace('\n', ' '));
         b.setOnClickListener(v -> {
             if (cpOn[k]) openCp(k);
-            else say("ยังไม่ได้เชื่อมต่อ " + CP_LABEL[k].replace('\n', ' '));
+            else say(tr("ยังไม่ได้เชื่อมต่อ ", "Not connected: ") + CP_LABEL[k].replace('\n', ' '));
         });
         b.setOnLongClickListener(v -> { openCp(k); return true; }); // connection detection may be wrong
         press(b);
@@ -589,8 +605,10 @@ public class LauncherActivity extends Activity {
         } catch (Throwable t) { Log.w(TAG, "meta-data", t); }
         Log.i(TAG, "create sim=" + sim);
         prefs = getSharedPreferences(SplitHome.PREFS, MODE_PRIVATE);
+        Logic.en = isEn(getResources().getConfiguration());
         bridgeSwitch(getIntent());
         SimNet.I.start(this);
+        Apps.sync(this);
         // baseline SystemUI pid + crash flag, before any docking. SIM: only when installed as a privileged app
         if (!sim || checkSelfPermission("android.permission.MANAGE_ACTIVITY_STACKS") == PackageManager.PERMISSION_GRANTED)
             split = new SplitHome(this, prefs);
@@ -616,20 +634,39 @@ public class LauncherActivity extends Activity {
         root.addOnLayoutChangeListener((v, l, t, r, bt, ol, ot, or, ob) -> applyMode());
         buildUi();
         applyMode();
+        root.postDelayed(this::sayHomeIsUp, 1000); // after the first frame: it also ends the boot animation
+    }
+
+    /**
+     * The factory launcher tells the car that home is up; only then does lifecontrol start the wheel keys, Bluetooth music
+     * and other Flyme services. As HOME in its place we have to say it. The car sets the property: once per boot.
+     */
+    private void sayHomeIsUp() {
+        String up = "com.android.launcher3.startup";
+        try {
+            Object done = Class.forName("android.os.SystemProperties").getMethod("get", String.class).invoke(null, "vendor.lifec.pers." + up);
+            if (!"".equals(done)) return;
+            Log.i(TAG, "home is up, told " + startService(new Intent(up).setClassName("com.geely.lifecontrol", "com.geely.lifecontrol.LifeControlService")));
+        } catch (Throwable t) { Log.w(TAG, "home is up", t); }
     }
 
     private boolean isDark(Configuration c) {
         return Logic.darkTheme(prefs.getString("theme", "auto"), c.uiMode & Configuration.UI_MODE_NIGHT_MASK);
     }
 
+    private boolean isEn(Configuration c) { return Logic.english(prefs.getString("lang", "auto"), c.getLocales().get(0).getLanguage()); }
+
     /** (Re)builds every view with the current palette + rail side. Same activity, so the split is untouched. */
     private void buildUi() {
         pal = isDark(getResources().getConfiguration()) ? Pal.DARK : Pal.LIGHT;
+        Logic.en = isEn(getResources().getConfiguration());
         boolean right = !"left".equals(prefs.getString("rail", "right"));
         root.removeCallbacks(rebuildRun);
         root.removeAllViews();
         opts.clear();
         lastTitle = null;
+        shownMedia = null;
+        otherPkg = null; // its name may be in the other language
         root.setBackgroundColor(pal.page);
         View rail = buildRail();
         mapBox = buildMapBox();
@@ -657,6 +694,7 @@ public class LauncherActivity extends Activity {
         buildUi();
         if (modem) { this.modemPage.setVisibility(View.VISIBLE); readModem(); }
         if (open) {
+            fillDefaults();
             fillSim();
             this.settings.setVisibility(View.VISIBLE);
         }
@@ -704,21 +742,21 @@ public class LauncherActivity extends Activity {
         cpBtn[0] = cpBtn[1] = null;
         LinearLayout rail = new LinearLayout(this);
         rail.setOrientation(LinearLayout.VERTICAL);
-        railMaps = railBtn(R.drawable.ic_map, "แผนที่", RB_CURRENT, this::railMapsTap, null);
-        railMusic = railBtn(R.drawable.ic_music, "เพลง", RB_NORMAL, this::railMusicTap, null);
+        railMaps = railBtn(R.drawable.ic_map, tr("แผนที่", "Map"), RB_CURRENT, this::railMapsTap, null);
+        railMusic = railBtn(R.drawable.ic_music, tr("เพลง", "Music"), RB_NORMAL, this::railMusicTap, null);
         rail.addView(railMaps, m(lp(80, 68), 0, 0, 0, 24));
         rail.addView(railMusic, m(lp(80, 68), 0, 0, 0, 24));
         styleRail();
-        rail.addView(railBtn(R.drawable.ic_phone, "โทรศัพท์", RB_NORMAL,
-                () -> openComponent("com.android.dialer/.DialtactsActivity", "โทรศัพท์"), null), m(lp(80, 68), 0, 0, 0, 24));
-        rail.addView(railBtn(R.drawable.ic_energy, "พลังงาน", RB_NORMAL,
-                () -> openComponent("com.flyme.auto.energy/.EnergyActivity", "พลังงาน"), null), lp(80, 68));
+        rail.addView(railBtn(R.drawable.ic_phone, tr("โทรศัพท์", "Phone"), RB_NORMAL,
+                () -> openComponent("com.android.dialer/.DialtactsActivity", tr("โทรศัพท์", "Phone")), null), m(lp(80, 68), 0, 0, 0, 24));
+        rail.addView(railBtn(R.drawable.ic_energy, tr("พลังงาน", "Energy"), RB_NORMAL,
+                () -> openComponent("com.flyme.auto.energy/.EnergyActivity", tr("พลังงาน", "Energy")), null), lp(80, 68));
         addCpButton(rail, 0);
         addCpButton(rail, 1);
         rail.addView(new View(this), lpw(0, 0, 1));
-        rail.addView(railBtn(R.drawable.ic_gear, "ตั้งค่า", RB_NORMAL, () -> openSettings(settings.getVisibility() != View.VISIBLE), null),
+        rail.addView(railBtn(R.drawable.ic_gear, tr("ตั้งค่า", "Settings"), RB_NORMAL, () -> openSettings(settings.getVisibility() != View.VISIBLE), null),
                 m(lp(80, 68), 0, 0, 0, 24));
-        rail.addView(railBtn(R.drawable.ic_home, sim ? "หน้าหลัก" : "Flyme", RB_FLYME,
+        rail.addView(railBtn(R.drawable.ic_home, sim ? tr("หน้าหลัก", "Home") : "Flyme", RB_FLYME,
                 () -> { if (sim) openOtherHome(); else openComponent("com.flyme.auto.launcher/.main.LauncherActivity", "Flyme"); },
                 split != null ? this::splitDialog : null), lp(80, 80));
         return rail;
@@ -733,34 +771,44 @@ public class LauncherActivity extends Activity {
     }
     private void fillMapBox(FrameLayout tile) {
         boolean off = split != null && split.disabled();
+        String pkg = Apps.get(this, Apps.MAP);
         tile.removeAllViews();
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
         c.setGravity(Gravity.CENTER_HORIZONTAL);
-        ImageView ic = new ImageView(this);
-        ic.setImageResource(R.drawable.ic_launcher);
-        c.addView(ic, lp(96, 96));
-        c.addView(text("Google Maps", 40, pal.text, Typeface.DEFAULT_BOLD), m(lp(-2, -2), 0, 12, 0, 0));
-        c.addView(text(off ? "การแสดงแผนที่ในหน้านี้ปิดอยู่" : "แตะเพื่อเปิดแผนที่", 24, pal.text2, Typeface.DEFAULT), m(lp(-2, -2), 0, 8, 0, 0));
-        if (off) {
-            TextView b = text("เปิดแผนที่ในหน้านี้", 26, Pal.ON_BRAND, medium);
+        if (pkg == null) c.addView(icon(R.drawable.ic_map, 96, pal.text2));
+        else {
+            ImageView ic = new ImageView(this);
+            ic.setImageDrawable(freshIcon(pkg));
+            c.addView(ic, lp(96, 96));
+        }
+        c.addView(text(pkg == null ? tr("ยังไม่มีแอปแผนที่", "No map app yet") : Apps.name(this, Apps.MAP), 40, pal.text, Typeface.DEFAULT_BOLD), m(lp(-2, -2), 0, 12, 0, 0));
+        c.addView(text(pkg == null ? tr("ไม่พบ Google Maps ในรถคันนี้ เลือกแอปที่จะเปิดแทนได้", "Google Maps is not in this car. Choose another app to open instead.") : off ? tr("การแสดงแผนที่ในหน้านี้ปิดอยู่", "The map on this page is turned off") : tr("แตะเพื่อเปิดแผนที่", "Tap to open the map"),
+                24, pal.text2, Typeface.DEFAULT), m(lp(-2, -2), 0, 8, 0, 0));
+        if (pkg == null || off) {
+            TextView b = text(pkg == null ? tr("เลือกแอป", "Choose app") : tr("เปิดแผนที่ในหน้านี้", "Show the map on this page"), 26, Pal.ON_BRAND, medium);
             b.setGravity(Gravity.CENTER);
             b.setPadding(dp(32), 0, dp(32), 0);
             b.setBackground(btnBg(Pal.BRAND, 12));
-            b.setOnClickListener(v -> { split.setDisabled(false); root.postDelayed(dockRun, 300); });
+            b.setOnClickListener(v -> {
+                if (pkg == null) { openPicker(Apps.MAP, null); return; }
+                split.setDisabled(false);
+                root.postDelayed(dockRun, 300);
+            });
             press(b);
             c.addView(b, m(lp(-2, 76), 0, 24, 0, 0));
         }
+        if (pkg == null) c.addView(text(tr("เปลี่ยนทีหลังได้ใน ตั้งค่า › แอปเริ่มต้น", "You can change this later in Settings › Default apps"), 20, pal.text2, Typeface.DEFAULT), m(lp(-2, -2), 0, 20, 0, 0));
         tile.addView(c, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
     }
     private void splitDialog() {
         if (split == null) return;
         try {
             new AlertDialog.Builder(this, pal.dark ? android.R.style.Theme_DeviceDefault_Dialog : android.R.style.Theme_DeviceDefault_Light_Dialog)
-                    .setTitle("แบ่งจอกับแผนที่")
-                    .setMessage(split.disabled() ? "ตอนนี้: ปิด" : "ตอนนี้: เปิด")
-                    .setPositiveButton("เปิด", (d, w) -> { split.setDisabled(false); root.postDelayed(split::dock, 300); })
-                    .setNegativeButton("ปิด", (d, w) -> split.setDisabled(true))
+                    .setTitle(tr("แบ่งจอกับแผนที่", "Split screen with the map"))
+                    .setMessage(split.disabled() ? tr("ตอนนี้: ปิด", "Now: off") : tr("ตอนนี้: เปิด", "Now: on"))
+                    .setPositiveButton(tr("เปิด", "On"), (d, w) -> { split.setDisabled(false); root.postDelayed(split::dock, 300); })
+                    .setNegativeButton(tr("ปิด", "Off"), (d, w) -> split.setDisabled(true))
                     .show();
         } catch (Throwable t) { Log.w(TAG, "split dialog", t); }
     }
@@ -779,7 +827,7 @@ public class LauncherActivity extends Activity {
     }
     @Override public void onConfigurationChanged(Configuration c) {
         super.onConfigurationChanged(c);
-        if (isDark(c) != pal.dark) buildUi(); // theme follows the system day/night switch
+        if (isDark(c) != pal.dark || isEn(c) != Logic.en) buildUi(); // follows the car's day/night switch and language
         applyMode();
     }
     @Override public void onMultiWindowModeChanged(boolean in, Configuration c) {
@@ -799,6 +847,7 @@ public class LauncherActivity extends Activity {
         wrap.addView(buildEditor(), new FrameLayout.LayoutParams(-1, -1));
         wrap.addView(buildSettings(), new FrameLayout.LayoutParams(-1, -1));
         wrap.addView(buildModem(), new FrameLayout.LayoutParams(-1, -1));
+        wrap.addView(buildPicker(), new FrameLayout.LayoutParams(-1, -1));
         return wrap;
     }
     /** Media + favourites; the source / queue sheets cover both (top of media -> bottom of favourites). */
@@ -851,12 +900,12 @@ public class LauncherActivity extends Activity {
         rangeTv = text("--", 22, pal.text, medium);
         socBar = bar(10, Pal.GREEN);
         fullIn = text("", 17, pal.text2, Typeface.DEFAULT);
-        v.addView(energyCol(socNum, text("%", 22, pal.text2, medium), text("วิ่งได้อีก", 17, pal.text2, Typeface.DEFAULT), rangeTv,
+        v.addView(energyCol(socNum, text("%", 22, pal.text2, medium), text(tr("วิ่งได้อีก", "Range"), 17, pal.text2, Typeface.DEFAULT), rangeTv,
                 socBar, m(lp(-1, 10), 0, 4, 0, 4), fullIn), lpw(0, -2, 1));
         v.addView(divider(), m(lp(1, -1), 22, 0, 22, 0));
         powNum = text("--", 46, pal.text, numBold);
         powUnit = text("kW", 22, pal.text2, medium);
-        powLbl = text("กำลังไฟ", 17, pal.text2, Typeface.DEFAULT);
+        powLbl = text(tr("กำลังไฟ", "Power"), 17, pal.text2, Typeface.DEFAULT);
         bolt = getDrawable(R.drawable.ic_bolt).mutate();
         bolt.setTint(pal.greenText);
         bolt.setBounds(0, 0, dp(20), dp(20));
@@ -910,16 +959,16 @@ public class LauncherActivity extends Activity {
         cellTv.setText(Logic.cellText(signals.cell));
         wifiFan.setLevel(signals.wifi);
         wifiTv.setText(Logic.wifiText(signals.wifi));
-        wifiBtn.setContentDescription("Wi-Fi " + wifiTv.getText() + " แตะเพื่อตั้งค่า");
-        cellBtn.setContentDescription(cellNet.getText() + " " + cellTv.getText() + " แตะเพื่อดูรายละเอียด");
+        wifiBtn.setContentDescription("Wi-Fi " + wifiTv.getText() + tr(" แตะเพื่อตั้งค่า", " Tap for settings"));
+        cellBtn.setContentDescription(cellNet.getText() + " " + cellTv.getText() + tr(" แตะเพื่อดูรายละเอียด", " Tap for details"));
         if (modemPage.getVisibility() == View.VISIBLE) readModem(); // the car reports every 5 s
     }
 
     // ---------- vehicle card: speed + gear | drive mode + regen ----------
-    private View setRow(String label, View seg, int hDp) {
+    private View setRow(String label, int wDp, View seg, int hDp) {
         LinearLayout r = new LinearLayout(this);
         r.setGravity(Gravity.CENTER_VERTICAL);
-        r.addView(text(label, 20, pal.text2, Typeface.DEFAULT), m(lp(84, -2), 0, 0, 12, 0));
+        r.addView(text(label, 20, pal.text2, Typeface.DEFAULT), m(lp(wDp, -2), 0, 0, 12, 0));
         r.addView(seg, lpw(0, hDp, 1));
         return r;
     }
@@ -933,7 +982,7 @@ public class LauncherActivity extends Activity {
         spdTv = text("--", 76, pal.text, numBold);
         spdTv.setIncludeFontPadding(false);
         left.addView(spdTv, lp(-2, -2));
-        left.addView(text("กม./ชม.", 20, pal.text2, Typeface.DEFAULT), m(lp(-2, -2), 0, 4, 0, 12));
+        left.addView(text(tr("กม./ชม.", "km/h"), 20, pal.text2, Typeface.DEFAULT), m(lp(-2, -2), 0, 4, 0, 12));
         FrameLayout gears = new FrameLayout(this); // one chip slides between P R N D (36 chip + 6 gap)
         gearChip = new View(this);
         gearChip.setVisibility(View.INVISIBLE);
@@ -952,13 +1001,13 @@ public class LauncherActivity extends Activity {
         LinearLayout sets = new LinearLayout(this);
         sets.setOrientation(LinearLayout.VERTICAL);
         segMode = new Seg(MODES, (s, i) -> modeTap(false, i));
-        segRegen = new Seg(REGENS, (s, i) -> modeTap(true, i));
+        segRegen = new Seg(new String[] {tr("ต่ำ", "Low"), tr("กลาง", "Mid"), tr("สูง", "High")}, (s, i) -> modeTap(true, i));
         if (!sim) { // real car: only a deliberate long-press leaves for the car settings app
             segMode.onLong(this::openCarSettings);
             segRegen.onLong(this::openCarSettings);
         }
-        sets.addView(setRow("โหมดขับ", segMode, 84), m(lp(-1, -2), 0, 0, 0, 10));
-        sets.addView(setRow("ชาร์จคืน", segRegen, 84), lp(-1, -2));
+        sets.addView(setRow(tr("โหมดขับ", "Drive"), 84, segMode, 84), m(lp(-1, -2), 0, 0, 0, 10));
+        sets.addView(setRow(tr("ชาร์จคืน", "Regen"), 84, segRegen, 84), lp(-1, -2));
         v.addView(sets, lpw(0, -2, 1));
         return v;
     }
@@ -969,11 +1018,11 @@ public class LauncherActivity extends Activity {
             return;
         }
         // real car: first write only in P; once a write was read back OK, allowed any time. UI moves only on the car's read-back
-        if (veh == null || !veh.modes.has(regen)) { say("เปลี่ยนไม่ได้"); return; }
-        if (!Logic.modeWriteAllowed(veh.modes.verified(regen), live.gear, live.speed)) { say("ครั้งแรกเปลี่ยนตอนจอด (เกียร์ P)"); return; }
-        veh.modes.set(regen, i, () -> say("เปลี่ยนไม่ได้"));
+        if (veh == null || !veh.modes.has(regen)) { say(tr("เปลี่ยนไม่ได้", "Could not change it")); return; }
+        if (!Logic.modeWriteAllowed(veh.modes.verified(regen), live.gear, live.speed)) { say(tr("ครั้งแรกเปลี่ยนตอนจอด (เกียร์ P)", "Make the first change while parked (gear P)")); return; }
+        veh.modes.set(regen, i, () -> say(tr("เปลี่ยนไม่ได้", "Could not change it")));
     }
-    private void openCarSettings() { openPkg(this, CAR_SETTINGS, "การตั้งค่ารถ"); }
+    private void openCarSettings() { openPkg(this, CAR_SETTINGS, tr("การตั้งค่ารถ", "Car settings")); }
     private void setGear(int g) {
         if (g == shownGear) return;
         for (int k = 0; k < 4; k++) gearTv[k].setTextColor(k == g ? Pal.ON_BRAND : pal.text2);
@@ -997,6 +1046,10 @@ public class LauncherActivity extends Activity {
     private final Map<String, Drawable> iconCache = new HashMap<>();
     private List<AppInfo> allApps;
     private LinearLayout favRow, editor, settings;
+    private ScrollView setScroll;
+    private Object[] shownMedia; // what the song card shows, null = draw it
+    private String otherPkg, otherName; // the playing app that is neither the music nor the video app
+    private View simCard;
     private TextView simState, simUsed;
     private LinearLayout simList;
     private final Map<String, SimRow> simRows = new HashMap<>();
@@ -1013,7 +1066,7 @@ public class LauncherActivity extends Activity {
                 if (getPackageName().equals(p) || !seen.add(p)) continue;
                 AppInfo a = new AppInfo();
                 a.pkg = p;
-                a.label = String.valueOf(ri.loadLabel(pm));
+                a.label = label(this, ri);
                 out.add(a);
             }
             Collections.sort(out, (x, y) -> String.CASE_INSENSITIVE_ORDER.compare(x.label, y.label));
@@ -1027,8 +1080,14 @@ public class LauncherActivity extends Activity {
     private Drawable iconOf(String pkg) {
         Drawable d = iconCache.get(pkg);
         if (d == null) {
-            try { d = getPackageManager().getApplicationIcon(pkg); } catch (Throwable t) { Log.w(TAG, "icon " + pkg, t); }
-            if (d != null) iconCache.put(pkg, d);
+            try { // a copy at the size we show: some car apps carry icons of 1306 x 1306, 7 MB each
+                Drawable full = getPackageManager().getApplicationIcon(pkg);
+                Bitmap b = Bitmap.createBitmap(dp(80), dp(80), Bitmap.Config.ARGB_8888);
+                full.setBounds(0, 0, b.getWidth(), b.getHeight());
+                full.draw(new Canvas(b));
+                iconCache.put(pkg, d = new BitmapDrawable(getResources(), b));
+            } catch (PackageManager.NameNotFoundException e) { // not installed
+            } catch (Throwable t) { Log.w(TAG, "icon " + pkg, t); }
         }
         return d;
     }
@@ -1071,8 +1130,8 @@ public class LauncherActivity extends Activity {
         card.setBackground(shape(pal.card, 16, false));
         LinearLayout head = new LinearLayout(this);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        head.addView(text("แอปโปรด", 26, pal.text, medium), lpw(0, -2, 1));
-        head.addView(pill("แก้ไข", () -> openEditor(true)), lp(-2, 52));
+        head.addView(text(tr("แอปโปรด", "Favorites"), 26, pal.text, medium), lpw(0, -2, 1));
+        head.addView(pill(tr("แก้ไข", "Edit"), () -> openEditor(true)), lp(-2, 52));
         card.addView(head, m(lp(-1, -2), 0, 0, 0, 14));
         favRow = new LinearLayout(this);
         card.addView(favRow, lp(-1, -2));
@@ -1099,7 +1158,7 @@ public class LauncherActivity extends Activity {
                 g.setStroke(dp(2), pal.fill);
                 plus.setBackground(g);
                 slot.addView(plus, lp(80, 80));
-                slot.addView(appLabel("เพิ่ม", pal.text2), m(lp(-1, -2), 0, 10, 0, 0));
+                slot.addView(appLabel(tr("เพิ่ม", "Add"), pal.text2), m(lp(-1, -2), 0, 10, 0, 0));
                 slot.setOnClickListener(x -> openEditor(true));
             }
             if (i <= favs.size()) {
@@ -1117,10 +1176,10 @@ public class LauncherActivity extends Activity {
         for (int i = 0; i < keys.length; i++) if (keys[i].equals(v)) cur = i;
         Seg s = new Seg(items, (seg, i) -> { seg.select(i, true); setPref(pref, keys[i]); });
         s.select(cur, false);
-        return setRow(label, s, 64);
+        return setRow(label, Logic.en ? 98 : 84, s, 64); // "Language" is the longest
     }
     private TextView doneBtn(Runnable r) {
-        TextView done = text("เสร็จ", 22, Pal.ON_BRAND, medium);
+        TextView done = text(tr("เสร็จ", "Done"), 22, Pal.ON_BRAND, medium);
         done.setGravity(Gravity.CENTER);
         done.setPadding(dp(30), 0, dp(30), 0);
         done.setBackground(btnBg(Pal.BRAND, 12));
@@ -1144,19 +1203,26 @@ public class LauncherActivity extends Activity {
         settings.setVisibility(View.GONE);
         LinearLayout head = new LinearLayout(this);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        head.addView(text("การตั้งค่า", 26, pal.text, medium), lpw(0, -2, 1));
+        head.addView(text(tr("การตั้งค่า", "Settings"), 26, pal.text, medium), lpw(0, -2, 1));
         head.addView(doneBtn(() -> openSettings(false)), lp(-2, 56));
         settings.addView(head, m(lp(-1, -2), 0, 0, 0, 14));
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        setScroll = new ScrollView(this);
+        setScroll.addView(body);
+        settings.addView(setScroll, lpw(-1, 0, 1));
 
         LinearLayout look = settingCard();
-        look.addView(settingRow("ธีม", new String[] {"อัตโนมัติ", "กลางวัน", "กลางคืน"}, THEME_KEYS, "theme", "auto"), m(lp(-1, -2), 0, 0, 0, 12));
-        look.addView(settingRow("เมนู", new String[] {"ขวาสุด", "ติดแผนที่"}, RAIL_KEYS, "rail", "right"), lp(-1, -2));
-        settings.addView(look, m(lp(-1, -2), 0, 0, 0, 16));
+        look.addView(settingRow(tr("ธีม", "Theme"), new String[] {tr("อัตโนมัติ", "Auto"), tr("กลางวัน", "Day"), tr("กลางคืน", "Night")}, THEME_KEYS, "theme", "auto"), m(lp(-1, -2), 0, 0, 0, 12));
+        look.addView(settingRow(tr("เมนู", "Menu"), new String[] {tr("ขวาสุด", "Far right"), tr("ติดแผนที่", "Next to map")}, RAIL_KEYS, "rail", "right"), m(lp(-1, -2), 0, 0, 0, 12));
+        look.addView(settingRow(tr("ภาษา", "Language"), new String[] {tr("ตามรถ", "Car"), "ไทย", "English"}, LANG_KEYS, "lang", "auto"), lp(-1, -2)); // each language in its own words
+        body.addView(look, m(lp(-1, -2), 0, 0, 0, 16));
+        body.addView(buildDefaults(), m(lp(-1, -2), 0, 0, 0, 16));
 
         LinearLayout net = settingCard();
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.addView(text("แอปที่ใช้เน็ตซิมรถได้", 24, pal.text, medium), m(lpw(0, -2, 1), 0, 0, 12, 0));
+        row.addView(text(tr("แอปที่ใช้เน็ตซิมรถได้", "Apps on the car's SIM"), 24, pal.text, medium), m(lpw(0, -2, 1), 0, 0, 12, 0));
         simUsed = note();
         row.addView(simUsed, lp(-2, -2));
         net.addView(row, lp(-1, -2));
@@ -1164,11 +1230,126 @@ public class LauncherActivity extends Activity {
         net.addView(simState, m(lp(-1, -2), 0, 8, 0, 8));
         simList = new LinearLayout(this);
         simList.setOrientation(LinearLayout.VERTICAL);
-        ScrollView sc = new ScrollView(this);
-        sc.addView(simList);
-        net.addView(sc, lpw(-1, 0, 1));
-        settings.addView(net, lpw(-1, 0, 1));
+        net.addView(simList, lp(-1, -2));
+        body.addView(simCard = net, lp(-1, -2));
         return settings;
+    }
+
+    // ---------- default apps: map, music, video ----------
+    private static final String[][] SLOT = {{"แผนที่", "map"}, {"เพลง", "music"}, {"วิดีโอ", "video"}}, SLOT_LABEL = {{"แผนที่", "Map"}, {"เพลง", "Music"}, {"วิดีโอ", "Video"}};
+    private final ImageView[] defIcon = new ImageView[SLOT.length];
+    private final TextView[] defName = new TextView[SLOT.length], defBtn = new TextView[SLOT.length];
+    private LinearLayout picker, pickList;
+    private TextView pickTitle;
+    private ScrollView pickScroll;
+    private View buildDefaults() {
+        LinearLayout c = settingCard();
+        c.addView(text(tr("แอปเริ่มต้น", "Default apps"), 24, pal.text, medium), m(lp(-1, -2), 0, 0, 0, 6));
+        for (int i = 0; i < SLOT.length; i++) {
+            final int slot = i;
+            LinearLayout r = new LinearLayout(this), t = new LinearLayout(this);
+            r.setGravity(Gravity.CENTER_VERTICAL);
+            r.addView(defIcon[i] = new ImageView(this), lp(52, 52));
+            t.setOrientation(LinearLayout.VERTICAL);
+            t.addView(text(tr(SLOT_LABEL[i]), 18, pal.text2, Typeface.DEFAULT), lp(-1, -2));
+            t.addView(defName[i] = text("", 22, pal.text, Typeface.DEFAULT), lp(-1, -2));
+            defName[i].setEllipsize(TextUtils.TruncateAt.END);
+            r.addView(t, m(lpw(0, -2, 1), 16, 0, 12, 0));
+            LinearLayout b = pill("", () -> openPicker(slot, null));
+            defBtn[i] = (TextView) b.getChildAt(0);
+            b.addView(icon(R.drawable.ic_chevron, 22, pal.text2), m(lp(22, 22), 6, 0, 0, 0));
+            b.setContentDescription(tr("เปลี่ยนแอป" + SLOT[i][0], "Change " + SLOT[i][1] + " app"));
+            r.addView(b, lp(-2, 52));
+            c.addView(r, lp(-1, 76));
+        }
+        return c;
+    }
+    private void fillDefaults() {
+        for (int i = 0; i < SLOT.length; i++) {
+            String p = Apps.get(this, i);
+            if (p == null) defIcon[i].setImageResource(i == Apps.MAP ? R.drawable.ic_map : i == Apps.MUSIC ? R.drawable.ic_music : R.drawable.ic_yt);
+            else defIcon[i].setImageDrawable(freshIcon(p));
+            defIcon[i].setColorFilter(p == null ? new android.graphics.PorterDuffColorFilter(pal.text2, android.graphics.PorterDuff.Mode.SRC_IN) : null);
+            defName[i].setText(p == null ? tr("ไม่พบแอป", "App not found") : appName(this, p));
+            defName[i].setTextColor(p == null ? pal.text2 : pal.text);
+            defBtn[i].setText(p == null ? tr("เลือก", "Choose") : tr("เปลี่ยน", "Change"));
+        }
+    }
+    private View buildPicker() {
+        picker = new LinearLayout(this);
+        picker.setOrientation(LinearLayout.VERTICAL);
+        picker.setPadding(0, dp(4), 0, 0);
+        picker.setBackgroundColor(pal.page);
+        picker.setClickable(true);
+        picker.setVisibility(View.GONE);
+        LinearLayout head = new LinearLayout(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(pickTitle = text("", 26, pal.text, medium), lpw(0, -2, 1));
+        head.addView(pill(tr("ปิด", "Close"), () -> pop(picker, false)), lp(-2, 56));
+        picker.addView(head, m(lp(-1, -2), 0, 0, 0, 14));
+        pickList = settingCard();
+        pickList.setPadding(dp(16), dp(14), dp(16), dp(14));
+        pickScroll = new ScrollView(this);
+        pickScroll.addView(pickList);
+        picker.addView(pickScroll, lpw(-1, 0, 1));
+        return picker;
+    }
+    /** Choose the app for a slot. after = what the user was trying to do, null = nothing. */
+    void openPicker(int slot, Runnable after) {
+        pickTitle.setText(tr("เลือกแอป" + SLOT[slot][0], "Choose " + SLOT[slot][1] + " app"));
+        pickList.removeAllViews();
+        String cur = Apps.get(this, slot);
+        List<AppInfo> fit = new ArrayList<>(), rest = new ArrayList<>();
+        for (AppInfo a : launchables())
+            if (slot == Apps.MAP || !Logic.carApp(a.pkg)) (a.pkg.equals(cur) || Apps.fits(this, slot, a.pkg) ? fit : rest).add(a);
+        pickHead(tr((fit.isEmpty() ? "ไม่พบแอป" : "แอป") + SLOT[slot][0] + "ในรถคันนี้", (fit.isEmpty() ? "No " + SLOT[slot][1] : SLOT_LABEL[slot][1]) + " apps in this car"));
+        for (AppInfo a : fit) pickRow(slot, a, a.pkg.equals(cur), after);
+        if (!rest.isEmpty()) pickHead(tr("แอปอื่น", "Other apps"));
+        for (AppInfo a : rest) pickRow(slot, a, false, after);
+        pickScroll.scrollTo(0, 0);
+        pop(picker, true);
+    }
+    private void pickHead(String s) { pickList.addView(text(s, 19, pal.text2, Typeface.DEFAULT), m(lp(-1, -2), 2, pickList.getChildCount() == 0 ? 0 : 12, 0, 6)); }
+    private void pickRow(int slot, AppInfo a, boolean on, Runnable after) {
+        LinearLayout r = new LinearLayout(this), t = new LinearLayout(this);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(dp(18), 0, dp(18), 0);
+        GradientDrawable g = shape(on ? (Pal.BRAND & 0xFFFFFF) | 0x2E000000 : 0, 12, false);
+        if (on) g.setStroke(dp(2), Pal.BRAND);
+        r.setBackground(btnBg(g, 12, false));
+        ImageView ic = new ImageView(this);
+        ic.setImageDrawable(freshIcon(a.pkg));
+        r.addView(ic, lp(56, 56));
+        t.setOrientation(LinearLayout.VERTICAL);
+        TextView name = text(a.label, 22, pal.text, Typeface.DEFAULT);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        t.addView(name, lp(-1, -2));
+        if (slot == Apps.MAP) {
+            Intent i = getPackageManager().getLaunchIntentForPackage(a.pkg);
+            t.addView(text(i == null || Apps.dockable(this, i) ? tr("แบ่งจอได้", "Works in split screen") : tr("แบ่งจอไม่ได้ · จะเปิดเต็มจอ", "No split screen · opens full screen"), 18, pal.text2, Typeface.DEFAULT), lp(-1, -2));
+        }
+        r.addView(t, m(lpw(0, -2, 1), 18, 0, 12, 0));
+        if (on) r.addView(text(tr("✓ ใช้อยู่", "✓ In use"), 20, pal.dark ? 0xFF6EA4FF : Pal.BRAND, medium));
+        r.setOnClickListener(x -> choose(slot, a.pkg, after));
+        press(r);
+        pickList.addView(r, lp(-1, 80));
+    }
+    private void choose(int slot, String pkg, Runnable after) {
+        boolean same = pkg.equals(Apps.get(this, slot));
+        Log.i(TAG, "default app " + slot + " -> " + pkg);
+        Apps.set(this, slot, pkg);
+        pop(picker, false);
+        if (slot == Apps.MAP && !same) {
+            if (split != null) {
+                root.removeCallbacks(dockRun);
+                split.mapChanged();
+                root.postDelayed(dockRun, 500); // the old split has to be gone first
+            }
+            fillMapBox((FrameLayout) mapBox);
+        }
+        fillDefaults();
+        renderMedia();
+        if (after != null) after.run();
     }
     private static final class SimRow { Seg seg; TextView used; }
     /** One row per app that may get the SIM, map apps first. */
@@ -1195,14 +1376,14 @@ public class LauncherActivity extends Activity {
             SimRow sr = new SimRow();
             sr.used = note();
             t.addView(sr.used, m(lp(-1, -2), 0, 2, 0, 0));
-            if (SplitHome.MAPS_CAR.equals(a.pkg)) {
+            if (Apps.MAPS_CAR.equals(a.pkg)) {
                 TextView tip = note();
-                tip.setText("ตั้งแผนที่ออฟไลน์ใน Maps เป็น \"ด้วยตัวเอง\" เพื่อไม่ให้อัปเดตผ่านซิม");
+                tip.setText(tr("ตั้งแผนที่ออฟไลน์ใน Maps เป็น \"ด้วยตัวเอง\" เพื่อไม่ให้อัปเดตผ่านซิม", "In Maps, turn off automatic offline map updates so they do not use the SIM"));
                 t.addView(tip, m(lp(-1, -2), 0, 2, 0, 0));
             }
             r.addView(t, m(lpw(0, -2, 1), 16, 0, 12, 0));
-            sr.seg = new Seg(new String[] {"ปิด", "เปิด"}, (seg, i) -> SimNet.I.set(a.pkg, i == 1));
-            sr.seg.setContentDescription("เน็ตซิม " + a.label);
+            sr.seg = new Seg(new String[] {tr("ปิด", "Off"), tr("เปิด", "On")}, (seg, i) -> SimNet.I.set(a.pkg, i == 1));
+            sr.seg.setContentDescription(tr("เน็ตซิม ", "SIM data ") + a.label);
             r.addView(sr.seg, lp(180, 60));
             sr.used.setTag(maps.contains(a.pkg));
             simRows.put(a.pkg, sr);
@@ -1219,7 +1400,9 @@ public class LauncherActivity extends Activity {
         if (on) {
             if (editor.getVisibility() == View.VISIBLE) closeEditor();
             openModem(false);
+            fillDefaults();
             fillSim();
+            setScroll.scrollTo(0, 0);
             SimNet.I.refresh();
         }
         pop(settings, on);
@@ -1232,17 +1415,18 @@ public class LauncherActivity extends Activity {
             Long b = n.bytes.get(e.getKey());
             if (b != null) sum += b;
             e.getValue().seg.select(on.contains(e.getKey()) ? 1 : 0, true);
-            e.getValue().used.setText((Boolean.TRUE.equals(e.getValue().used.getTag()) ? "แนะนำ · " : "") + "เดือนนี้รับ " + Logic.fmtMb(b == null ? -1 : b));
+            e.getValue().used.setText((Boolean.TRUE.equals(e.getValue().used.getTag()) ? tr("แนะนำ · ", "Recommended · ") : "") + tr("เดือนนี้รับ ", "This month: ") + Logic.fmtMb(b == null ? -1 : b));
         }
-        simUsed.setText(rich("เดือนนี้รับรวม ", Logic.fmtMb(n.bytes.isEmpty() ? -1 : sum), ""));
-        simState.setText(n.state == SimNet.BUSY ? "กำลังบันทึก…"
-                : n.state == SimNet.ERROR ? "ไม่สำเร็จ: " + n.error
-                : n.state == SimNet.ON ? "เปิดให้ " + on.size() + " แอป · ถ้าต่อ Wi-Fi จะใช้ Wi-Fi ก่อน"
-                : on.isEmpty() ? "ปิดอยู่ · ทุกแอปใช้เน็ตได้เฉพาะ Wi-Fi" : "รอเครือข่ายของรถ…");
+        simUsed.setText(rich(tr("เดือนนี้รับรวม ", "This month: "), Logic.fmtMb(n.bytes.isEmpty() ? -1 : sum), ""));
+        simState.setText(n.state == SimNet.BUSY ? tr("กำลังบันทึก…", "Saving…")
+                : n.state == SimNet.ERROR ? tr("ไม่สำเร็จ: ", "Failed: ") + tr(n.error)
+                : n.state == SimNet.ON ? tr("เปิดให้ " + on.size() + " แอป · ถ้าต่อ Wi-Fi จะใช้ Wi-Fi ก่อน", "On for " + on.size() + (on.size() == 1 ? " app" : " apps") + " · Wi-Fi comes first when connected")
+                : on.isEmpty() ? tr("ปิดอยู่ · ทุกแอปใช้เน็ตได้เฉพาะ Wi-Fi", "Off · apps can only use Wi-Fi") : tr("รอเครือข่ายของรถ…", "Waiting for the car's network…"));
         simState.setTextColor(n.state == SimNet.ON ? pal.greenText : n.state == SimNet.OFF ? pal.text2 : pal.text);
     }
     // ---------- car SIM details (overlay the side column) ----------
-    private static final String[] MODEM_ROWS = {"ผู้ให้บริการ", "ซิม", "เครือข่าย", "IP ในเครือข่าย", "เบอร์ซิม", "เลขซิม (ICCID)", "IMEI", "ฮาร์ดแวร์", "ซอฟต์แวร์", "ซอฟต์แวร์ MCU"};
+    private static final String[][] MODEM_ROWS = {{"ผู้ให้บริการ", "Operator"}, {"ซิม", "SIM"}, {"เครือข่าย", "Network"}, {"IP ในเครือข่าย", "IP in the network"}, {"เบอร์ซิม", "SIM phone number"},
+            {"เลขซิม (ICCID)", "SIM number (ICCID)"}, {"IMEI", "IMEI"}, {"ฮาร์ดแวร์", "Hardware"}, {"ซอฟต์แวร์", "Software"}, {"ซอฟต์แวร์ MCU", "MCU software"}};
     private static final int ID_FROM = 4, ID_TO = 7; // rows that identify the SIM: hidden until tapped
     private LinearLayout modemPage, modemBar;
     private SignalView modemBars;
@@ -1260,7 +1444,7 @@ public class LauncherActivity extends Activity {
         modemPage.setVisibility(View.GONE);
         LinearLayout head = new LinearLayout(this);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        head.addView(text("เน็ตซิมรถ", 26, pal.text, medium), lpw(0, -2, 1));
+        head.addView(text(tr("เน็ตซิมรถ", "Car SIM"), 26, pal.text, medium), lpw(0, -2, 1));
         head.addView(doneBtn(() -> openModem(false)), lp(-2, 56));
         modemPage.addView(head, m(lp(-1, -2), 0, 0, 0, 14));
         LinearLayout list = new LinearLayout(this);
@@ -1289,7 +1473,7 @@ public class LauncherActivity extends Activity {
             final int k = i;
             LinearLayout r = new LinearLayout(this);
             r.setGravity(Gravity.CENTER_VERTICAL);
-            r.addView(text(MODEM_ROWS[i], 20, pal.text2, Typeface.DEFAULT), lpw(0, -2, 1));
+            r.addView(text(tr(MODEM_ROWS[i]), 20, pal.text2, Typeface.DEFAULT), lpw(0, -2, 1));
             r.addView(modemVal[i] = text("", 20, pal.text, medium), lp(-2, -2));
             boolean id = i >= ID_FROM && i < ID_TO;
             if (id) {
@@ -1304,9 +1488,9 @@ public class LauncherActivity extends Activity {
         apps.setGravity(Gravity.CENTER_VERTICAL);
         apps.setPadding(dp(24), 0, dp(24), 0);
         apps.setBackground(btnBg(pal.card, 16));
-        apps.addView(text("แอปที่ใช้เน็ตซิมได้", 20, pal.text, medium), lpw(0, -2, 1));
+        apps.addView(text(tr("แอปที่ใช้เน็ตซิมได้", "Apps on the car's SIM"), 20, pal.text, medium), lpw(0, -2, 1));
         apps.addView(icon(R.drawable.ic_chevron, 22, pal.text2), lp(22, 22));
-        apps.setOnClickListener(x -> openSettings(true));
+        apps.setOnClickListener(x -> { openSettings(true); setScroll.post(() -> setScroll.scrollTo(0, simCard.getTop())); });
         press(apps);
         list.addView(apps, lp(-1, 64));
         renderModem();
@@ -1336,16 +1520,17 @@ public class LauncherActivity extends Activity {
         modemState.setText(Logic.cellText(level));
         boolean live = level >= 0 && modem.csq >= 0 && modem.csq <= 31; // no news from the car: the last strength is old
         modemDbm.setText(Logic.dbm(live ? modem.csq : -1));
-        modemCsq.setText(live ? "ระดับ " + modem.csq + " จาก 31" : modem.ok ? "" : "อ่านจากโมดูลไม่ได้");
+        modemCsq.setText(live ? tr("ระดับ ", "Level ") + modem.csq + tr(" จาก 31", " of 31") : modem.ok ? "" : tr("อ่านจากโมดูลไม่ได้", "Could not read the module"));
         setBar(modemBar, live ? modem.csq * 100f / 31 : 0);
-        String[] v = {Logic.operator(modem.operator), !modem.ok ? "--" : modem.simReady ? "พร้อมใช้" : "ไม่พร้อม", !modem.ok ? "--" : modem.online ? "ใช้ได้" : "ใช้ไม่ได้",
+        String[] v = {Logic.operator(modem.operator), !modem.ok ? "--" : modem.simReady ? tr("พร้อมใช้", "Ready") : tr("ไม่พร้อม", "Not ready"), !modem.ok ? "--" : modem.online ? tr("ใช้ได้", "Online") : tr("ใช้ไม่ได้", "Offline"),
                 modem.ip, modem.phone, modem.iccid, modem.imei, modem.hw, modem.sw, modem.mcu};
         for (int i = 0; i < v.length; i++) {
             String s = Logic.orDash(v[i]);
             if (i < ID_FROM || i >= ID_TO || "--".equals(s)) modemVal[i].setText(s);
             else {
-                SpannableStringBuilder b = new SpannableStringBuilder(idShown[i] ? s : "•••• ••••").append(idShown[i] ? "   ซ่อน" : "   ดู");
-                b.setSpan(new android.text.style.ForegroundColorSpan(pal.dark ? 0xFF6EA4FF : Pal.BRAND), b.length() - (idShown[i] ? 4 : 2), b.length(), 0);
+                String act = idShown[i] ? tr("ซ่อน", "Hide") : tr("ดู", "Show");
+                SpannableStringBuilder b = new SpannableStringBuilder(idShown[i] ? s : "•••• ••••").append("   ").append(act);
+                b.setSpan(new android.text.style.ForegroundColorSpan(pal.dark ? 0xFF6EA4FF : Pal.BRAND), b.length() - act.length(), b.length(), 0);
                 modemVal[i].setText(b);
             }
         }
@@ -1362,7 +1547,7 @@ public class LauncherActivity extends Activity {
         head.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
-        titles.addView(text("เลือกแอปโปรด", 26, pal.text, medium), lp(-2, -2));
+        titles.addView(text(tr("เลือกแอปโปรด", "Choose favorites"), 26, pal.text, medium), lp(-2, -2));
         edCount = text("", 20, pal.text2, Typeface.DEFAULT);
         edCount.setEllipsize(TextUtils.TruncateAt.END);
         titles.addView(edCount, m(lp(-2, -2), 0, 4, 0, 0));
@@ -1430,7 +1615,7 @@ public class LauncherActivity extends Activity {
         c.root.setAlpha(n == 0 && favs.size() >= MAX_FAV ? 0.35f : 1f);
         return c.root;
     }
-    private void updateEdCount() { edCount.setText("เลือกแล้ว " + favs.size() + "/" + MAX_FAV + " · ตัวเลขคือลำดับ · แตะอีกครั้งเพื่อเอาออก"); }
+    private void updateEdCount() { edCount.setText(tr("เลือกแล้ว ", "Selected ") + favs.size() + "/" + MAX_FAV + tr(" · ตัวเลขคือลำดับ · แตะอีกครั้งเพื่อเอาออก", " · in this order · tap to remove")); }
     private void openEditor(boolean animate) {
         updateEdCount();
         edAdapter.notifyDataSetChanged();
@@ -1455,16 +1640,15 @@ public class LauncherActivity extends Activity {
         TextView h = text(title, 26, pal.text, medium);
         h.setEllipsize(TextUtils.TruncateAt.END);
         head.addView(h, m(lpw(0, -2, 1), 0, 0, 12, 0));
-        head.addView(pill("ปิด", () -> pop(s, false)), lp(-2, 52));
+        head.addView(pill(tr("ปิด", "Close"), () -> pop(s, false)), lp(-2, 52));
         s.addView(head, m(lp(-1, -2), 0, 0, 0, 2));
         return s;
     }
     private View buildSourceSheet() {
-        srcSheet = sheet("เลือกแหล่งเสียง");
+        srcSheet = sheet(tr("เลือกแหล่งเสียง", "Choose source"));
         int[] ics = {R.drawable.ic_radio, R.drawable.ic_bluetooth, R.drawable.ic_usb, R.drawable.ic_ytm, R.drawable.ic_yt};
         for (int i = 0; i < SRC_KEYS.length; i++) {
             final String k = SRC_KEYS[i];
-            if ("yt".equals(k) && MediaHub.youtube(this) == null) continue;
             Opt o = new Opt();
             o.row = new LinearLayout(this);
             o.row.setGravity(Gravity.CENTER_VERTICAL);
@@ -1490,8 +1674,8 @@ public class LauncherActivity extends Activity {
             row.setPadding(dp(20), 0, dp(20), 0);
             row.setBackground(btnBg(pal.group, 12));
             ImageView iv = new ImageView(this);
-            try { iv.setImageDrawable(getPackageManager().getApplicationIcon(CP_PKG[k])); }
-            catch (Throwable t) { iv.setImageDrawable(getPackageManager().getDefaultActivityIcon()); }
+            Drawable ci = freshIcon(CP_PKG[k]);
+            iv.setImageDrawable(ci != null ? ci : getPackageManager().getDefaultActivityIcon());
             row.addView(iv, lp(30, 30));
             row.addView(text(CP_LABEL[k].replace('\n', ' '), 22, pal.text, Typeface.DEFAULT), m(lpw(0, -2, 1), 16, 0, 0, 0));
             row.setOnClickListener(x -> {
@@ -1520,7 +1704,7 @@ public class LauncherActivity extends Activity {
 
     private static final class QRow { TextView num, title, sub; GradientDrawable bg; }
     private View buildQueue() {
-        queueSheet = sheet("คิวเพลง");
+        queueSheet = sheet(tr("คิวเพลง", "Queue"));
         queueHead = (TextView) ((LinearLayout) queueSheet.getChildAt(0)).getChildAt(0);
         queueList = new ListView(this);
         queueList.setDivider(null);
@@ -1598,7 +1782,7 @@ public class LauncherActivity extends Activity {
         qItems = q;
         qActive = hub.activeQueueId();
         CharSequence t = hub.queueTitle();
-        queueHead.setText(TextUtils.isEmpty(t) ? "คิวเพลง" : t);
+        queueHead.setText(TextUtils.isEmpty(t) ? tr("คิวเพลง", "Queue") : t);
         queueAdapter.notifyDataSetChanged();
     }
     private void openQueue() {
@@ -1610,7 +1794,8 @@ public class LauncherActivity extends Activity {
         queueList.setSelection(Math.max(0, Logic.indexOfId(ids(q), qActive)));
     }
     @Override public void onBackPressed() {
-        if (modemPage != null && modemPage.getVisibility() == View.VISIBLE) openModem(false);
+        if (picker != null && picker.getVisibility() == View.VISIBLE) pop(picker, false);
+        else if (modemPage != null && modemPage.getVisibility() == View.VISIBLE) openModem(false);
         else if (settings != null && settings.getVisibility() == View.VISIBLE) openSettings(false);
         else if (editor != null && editor.getVisibility() == View.VISIBLE) closeEditor();
         else if (queueSheet != null && queueSheet.getVisibility() == View.VISIBLE) pop(queueSheet, false);
@@ -1635,10 +1820,12 @@ public class LauncherActivity extends Activity {
         pick.setBackground(btnBg(pal.group, 12));
         pickIcon = icon(R.drawable.ic_music, 26, pal.text);
         pickLabel = text("", 22, pal.text, Typeface.DEFAULT);
+        pickLabel.setMaxWidth(dp(240)); // any app's name may land here
+        pickLabel.setEllipsize(TextUtils.TruncateAt.END);
         pick.addView(pickIcon);
         pick.addView(pickLabel, m(lp(-2, -2), 10, 0, 10, 0));
         pick.addView(icon(R.drawable.ic_caret, 22, pal.text2));
-        pick.setContentDescription("เลือกแหล่งเสียง");
+        pick.setContentDescription(tr("เลือกแหล่งเสียง", "Choose source"));
         pick.setOnClickListener(x -> pop(srcSheet, true));
         press(pick);
         head.addView(pick, lp(-2, 56));
@@ -1646,15 +1833,15 @@ public class LauncherActivity extends Activity {
         FrameLayout queue = new FrameLayout(this);
         queue.setBackground(btnBg(pal.group, 12));
         queue.addView(icon(R.drawable.ic_queue, 28, pal.text), new FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER));
-        queue.setContentDescription("คิวเพลง");
+        queue.setContentDescription(tr("คิวเพลง", "Queue"));
         queue.setOnClickListener(x -> openQueue());
         queue.setVisibility(View.GONE);
         press(queue);
         qBtn = queue;
         head.addView(queue, m(lp(76, 52), 0, 0, 10, 0));
-        LinearLayout open = pill("เปิดแอป", () -> { if (hub != null) hub.openCurrent(); });
+        LinearLayout open = pill(tr("เปิดแอป", "Open app"), () -> { if (hub != null) hub.openCurrent(); });
         open.addView(icon(R.drawable.ic_chevron, 22, pal.text2), m(lp(22, 22), 6, 0, 0, 0));
-        open.setContentDescription("เปิดแอปของแหล่งเสียงนี้");
+        open.setContentDescription(tr("เปิดแอปของแหล่งเสียงนี้", "Open this source's app"));
         head.addView(open, lp(-2, 52));
         card.addView(head, lp(-1, -2));
 
@@ -1683,10 +1870,10 @@ public class LauncherActivity extends Activity {
         track.addView(subTv, m(lp(-1, -2), 0, 4, 0, 0));
         trackBox = track;
         top.addView(track, m(lpw(0, -2, 1), 16, 0, 8, 0));
-        top.addView(transport(R.drawable.ic_prev, false, "ก่อนหน้า", () -> { lastDir = -1; if (hub != null) hub.prev(); }), m(lp(72, 76), 0, 0, 4, 0));
-        btnPlay = transport(R.drawable.ic_play, true, "เล่น/หยุด", () -> { if (hub != null) hub.playPause(); });
+        top.addView(transport(R.drawable.ic_prev, false, tr("ก่อนหน้า", "Previous"), () -> { lastDir = -1; if (hub != null) hub.prev(); }), m(lp(72, 76), 0, 0, 4, 0));
+        btnPlay = transport(R.drawable.ic_play, true, tr("เล่น/หยุด", "Play/pause"), () -> { if (hub != null) hub.playPause(); });
         top.addView(btnPlay, m(lp(80, 80), 0, 0, 4, 0));
-        top.addView(transport(R.drawable.ic_next, false, "ถัดไป", () -> { lastDir = 1; if (hub != null) hub.next(); }), lp(72, 76));
+        top.addView(transport(R.drawable.ic_next, false, tr("ถัดไป", "Next"), () -> { lastDir = 1; if (hub != null) hub.next(); }), lp(72, 76));
         card.addView(top, m(lp(-1, -2), 0, 10, 0, 0));
 
         // progress
@@ -1721,18 +1908,18 @@ public class LauncherActivity extends Activity {
         if (socNum == null) return;
         rollNum(socNum, soc >= 0 ? String.format(java.util.Locale.US, "%.1f", soc) : "--"); // as the Flyme status bar: 67.2, not rounded to 67
         setBar(socBar, soc >= 0 ? soc : 0);
-        rangeTv.setText(rich("", range > 0 ? String.valueOf(range) : "--", " กม."));
-        Logic.Charge c = live.charge;
+        rangeTv.setText(rich("", range > 0 ? String.valueOf(range) : "--", tr(" กม.", " km")));
+        Logic.Charge c = soc >= 100f ? null : live.charge; // full: the car's charging numbers stand still
         chgCol.setVisibility(c != null ? View.VISIBLE : View.GONE);
         sigCol.setVisibility(c != null ? View.GONE : View.VISIBLE);
         if (c != null) {
             rollNum(powNum, Logic.chargeValue(c));
-            powUnit.setText(c.dc ? "kW" : "A");
-            powLbl.setText(c.dc ? "กำลังไฟ" : "≈ " + Logic.fmtKw(c.kw) + " kW");
-            roll(powState, c.dc ? "ชาร์จ DC" : "ชาร์จ AC", true);
+            powUnit.setText(c.showAmps() ? "A" : "kW");
+            powLbl.setText(Logic.chargeDetail(c));
+            roll(powState, c.dc ? tr("ชาร์จ DC", "DC") : tr("ชาร์จ AC", "AC"), true);
             setBar(powBar, c.fraction() * 100);
             powMax.setText(Logic.chargeMax(c));
-            fullIn.setText(c.fullMin > 0 ? "ชาร์จเต็มใน ~" + c.fullMin + " นาที" : "");
+            fullIn.setText(Logic.chargeLeft(c.fullMin));
             fullIn.setVisibility(c.fullMin > 0 ? View.VISIBLE : View.INVISIBLE); // keeps both bars aligned
         } else {
             fullIn.setVisibility(View.GONE);
@@ -1784,8 +1971,15 @@ public class LauncherActivity extends Activity {
             String k = hub.source();
             renderQueue(k);
             pickIcon.setImageResource(mediaIcon(k));
-            pickLabel.setText(Logic.label(k));
+            String p = "other".equals(k) ? hub.pkg() : null;
+            if (p != null && !p.equals(otherPkg)) { otherPkg = p; otherName = Apps.userApp(this, p) ? Apps.nameOf(this, p) : Logic.label(k); }
+            pickLabel.setText(p != null ? otherName : Logic.label(k));
             String title = hub.title();
+            Bitmap bm = hub.art();
+            Object[] now = {k, pickLabel.getText().toString(), title, hub.subtitle(), hub.playing(), bm, hub.radio(), hub.freqUnit(),
+                    Logic.musicName, Logic.videoName, MediaHub.appFor("ytm"), MediaHub.appFor("yt")};
+            if (Arrays.equals(now, shownMedia)) { renderProgress(); return; } // players report every second: only the time moved
+            shownMedia = now;
             if (lastTitle != null && !lastTitle.equals(title)) {
                 slideIn(trackBox, lastDir);
                 slideIn(art, lastDir);
@@ -1795,7 +1989,6 @@ public class LauncherActivity extends Activity {
             renderTitle(title);
             titleTv.setPlaying(hub.playing());
             subTv.setText(hub.subtitle());
-            Bitmap bm = hub.art();
             artImg.setImageBitmap(bm);
             boolean rad = "fm".equals(k) || "am".equals(k) || "dab".equals(k);
             boolean btUsb = "bt".equals(k) || "usb".equals(k);
@@ -1826,7 +2019,11 @@ public class LauncherActivity extends Activity {
                 SpannableStringBuilder sb = new SpannableStringBuilder(Logic.label(e.getKey()));
                 if (on) {
                     int s = sb.length();
-                    sb.append("\nกำลังเล่น");
+                    sb.append(tr("\nกำลังเล่น", "\nPlaying"));
+                    sb.setSpan(new AbsoluteSizeSpan(20, true), s, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                } else if (MediaHub.appFor(e.getKey()) == null) {
+                    int s = sb.length();
+                    sb.append(tr("\nไม่พบแอป · แตะเพื่อเลือก", "\nNo app · tap to choose"));
                     sb.setSpan(new AbsoluteSizeSpan(20, true), s, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 }
                 o.t.setText(sb);
@@ -1837,7 +2034,7 @@ public class LauncherActivity extends Activity {
                 boolean on = (i == 0 ? "cp" : "aa").equals(k);
                 cpRow[i].setBackground(btnBg(on ? Pal.BRAND : pal.group, 12));
                 TextView t = (TextView) cpRow[i].getChildAt(1);
-                t.setText(CP_LABEL[i].replace('\n', ' ') + (on ? " · กำลังเล่น" : ""));
+                t.setText(CP_LABEL[i].replace('\n', ' ') + (on ? tr(" · กำลังเล่น", " · playing") : ""));
                 t.setTextColor(on ? Pal.ON_BRAND : pal.text);
             }
             renderProgress();
@@ -1860,6 +2057,8 @@ public class LauncherActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         leaving = false;
+        Apps.sync(this); // apps may have come or gone while we were away
+        fillMapBox((FrameLayout) mapBox);
         SimNet.I.onChange = this::renderSim;
         renderSim();
         if (signals == null) signals = new Signals(this, this::renderSignals);
@@ -1950,10 +2149,12 @@ public class LauncherActivity extends Activity {
         signals.stop();
         root.removeCallbacks(dockRun);
         root.removeCallbacks(redock);
+        picker.setVisibility(View.GONE); // what it would do next belongs to the page we are leaving
         unbindCp(0);
         unbindCp(1);
         if (split != null && !leaving && !isChangingConfigurations()) split.noteStop();
         if (artImg != null) artImg.setImageDrawable(null);
+        shownMedia = null;
         if (veh != null) { try { veh.stop(); } catch (Throwable ignored) { } veh = null; }
         if (hub != null) { try { hub.stop(); } catch (Throwable ignored) { } hub = null; }
     }

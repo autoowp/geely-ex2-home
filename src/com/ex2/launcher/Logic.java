@@ -38,6 +38,13 @@ public final class Logic {
 
     // ---------- theme ----------
     /** Theme pref auto|day|night; auto follows Configuration.uiMode night bits (16 = day, 32 / undefined = night). */
+    // ---------- language ----------
+    static volatile boolean en;
+    /** {Thai, English} -> the one on screen. */
+    static String tr(String... thEn) { return thEn[en ? 1 : 0]; }
+    /** "auto" = as the car: Thai on a Thai car, English on every other. */
+    static boolean english(String pref, String carLang) { return "auto".equals(pref) ? !"th".equals(carLang) : "en".equals(pref); }
+
     static boolean darkTheme(String pref, int nightBits) {
         if ("day".equals(pref)) return false;
         if ("night".equals(pref)) return true;
@@ -93,16 +100,29 @@ public final class Logic {
         }
     }
 
-    static final float CHARGE_MAX_DC_KW = 70f, CHARGE_MAX_AC_A = 32f; // car limits: verify on the car, adjust here only
-    static final float AC_VOLT = 220f; // shortcut: AC kW = A x 220 V when no voltage is readable; use the measured V once verified
+    static final float CHARGE_MAX_DC_KW = 70f, CHARGE_MAX_AC_A = 32f; // 32 A = the car's own slider; the DC one is not checked on a car
 
+    /** What the charger really gives, 0 = the car does not say. Rounded as shown, so same() skips the noise. */
     static final class Charge {
         final boolean dc;
-        final float value, kw; // value = kW (DC) or A (AC)
-        final int fullMin;     // -1 = unknown
-        Charge(boolean dc, float value, float kw, int fullMin) { this.dc = dc; this.value = value; this.kw = kw; this.fullMin = fullMin; }
-        float max() { return dc ? CHARGE_MAX_DC_KW : CHARGE_MAX_AC_A; }
-        float fraction() { return Math.max(0f, Math.min(value / max(), 1f)); }
+        final float amps, volts, kw, limit; // limit = the AC current the owner allows
+        final int fullMin;
+        Charge(boolean dc, float amps, float volts, float kw, float limit, float fullMin) {
+            this.dc = dc;
+            this.amps = Math.round(amps * 10f) / 10f; // Math.round(NaN) = 0
+            this.volts = Math.round(volts);
+            this.kw = Math.round(kw * 10f) / 10f;
+            this.limit = Math.round(limit);
+            this.fullMin = Math.round(fullMin);
+        }
+        boolean same(Charge o) {
+            return o != null && dc == o.dc && amps == o.amps && volts == o.volts && kw == o.kw && limit == o.limit && fullMin == o.fullMin;
+        }
+        /** The big number: amps on AC, like the car's own page; kW on DC or when the car sends no amps. */
+        boolean showAmps() { return !dc && amps > 0f; }
+        float fraction() {
+            return Math.min(dc ? kw / CHARGE_MAX_DC_KW : showAmps() ? amps / (limit > 0f ? limit : CHARGE_MAX_AC_A) : kw / 7.5f, 1f);
+        }
     }
 
     private static boolean pos(float x) { return !Float.isNaN(x) && x > 0f; }
@@ -110,35 +130,38 @@ public final class Logic {
     private static float toKw(float x) { return x > 1000f ? x / 1000f : x; }
 
     /**
-     * Charging display, null = not charging. Inputs are the real ECARX ids (enums/units unverified), NaN = unreadable.
-     * acPwr/dcPwr = CHARGING_ALTERNATING/DIRECT_CURRENT_PWR, dchaA = DCHA_CHARGE_ACDC_CURRENT, acA = CHARGING_ALTERNATING_CURRENT_VAL,
-     * rateMw = EV_BATTERY_INSTANTANEOUS_CHARGE_RATE (AOSP mW, + = charging), battKw = pack kW (negative = into pack).
-     * gear = gearIndex (0 = P). Never while moving or in R/N/D. estMin: NaN = no real source -> fullMin -1.
+     * Charging display, null = not charging; NaN = unreadable. Checked against the car's own energy page on 2026-12-30 (AC only):
+     * acPwr/dcPwr (CHARGING_*_CURRENT_PWR) = its kW, amps x volts (DCHA_CHARGE_ACDC_*) with the second decimal cut off,
+     * limitA (CHARGING_ALTERNATING_CURRENT_VAL) = its AC limit slider, not a measurement, minutes (BMSH_FinishChgTime) = its time left.
+     * battKw = pack kW (negative = into the pack).
+     * gear = gearIndex (0 = P). Never while moving or in R/N/D.
      */
-    static Charge charge(float acPwr, float dcPwr, float dchaA, float acA, float rateMw, float estMin, int gear, float speed, float battKw) {
+    static Charge charge(float acPwr, float dcPwr, float amps, float volts, float limitA, float minutes, int gear, float speed, float battKw) {
         if (gear > 0 || (!Float.isNaN(speed) && Math.abs(speed) >= 1f)) return null;
         if (gear != 0 && Float.isNaN(speed)) return null; // not provably parked
-        boolean on = pos(acPwr) || pos(dcPwr) || (!Float.isNaN(dchaA) && dchaA > 0.5f) || pos(rateMw) || (!Float.isNaN(battKw) && battKw < -0.5f);
-        if (!on) return null;
-        int full = !Float.isNaN(estMin) && estMin > 0f ? Math.round(estMin) : -1;
-        float into = Float.isNaN(battKw) ? 0f : Math.max(0f, -battKw);
-        if (pos(rateMw)) into = Math.max(into, rateMw / 1e6f); // shortcut: AOSP unit mW; ECARX may differ
-        float acKw = pos(acPwr) ? toKw(acPwr) : into;
-        if (pos(dcPwr) || acKw > 7.5f) { // shortcut: no plug-type enum known; DC = DC power present or > 7.5 kW (on-board AC max 6.6)
-            float kw = pos(dcPwr) ? toKw(dcPwr) : acKw;
-            return new Charge(true, kw, kw, full);
-        }
-        float a = pos(acA) ? acA : pos(dchaA) ? dchaA : acKw * 1000f / AC_VOLT;
-        return new Charge(false, a, a * AC_VOLT / 1000f, full);
+        boolean flows = !Float.isNaN(amps) && amps > 0.5f;
+        if (!flows && !Float.isNaN(amps)) acPwr = Float.NaN; // unplugged: the car keeps the last AC power, only the amps drop to 0
+        if (!flows && !pos(acPwr) && !pos(dcPwr) && !(battKw < -0.5f)) return null;
+        float kw = pos(dcPwr) ? toKw(dcPwr) : pos(acPwr) ? toKw(acPwr) : flows && pos(volts) ? amps * volts / 1000f : Math.max(0f, -battKw);
+        boolean dc = pos(dcPwr) || kw > 7.5f; // shortcut: no plug-type enum known; the on-board AC charger takes 6.6 kW at most
+        if (!dc && minutes == 0f) return null; // done: the car keeps the last amps, volts and kW, only the time left drops to 0
+        return new Charge(dc, flows ? amps : 0f, volts, kw, dc ? 0f : limitA, minutes > 2880f ? 0f : minutes); // over 48 h = not a real time
     }
 
-    /** Big number while charging: DC kW with one decimal, AC whole amps. */
-    static String chargeValue(Charge c) {
-        return c.dc ? fmtKw(c.value) : String.valueOf(Math.round(c.value));
+    static String chargeValue(Charge c) { return fmtKw(c.showAmps() ? c.amps : c.kw); }
+
+    /** Beside the big number: the rest of volts, amps and kW. */
+    static String chargeDetail(Charge c) {
+        String v = c.volts > 0f ? Math.round(c.volts) + " V" : "", o = c.showAmps() ? c.kw > 0f ? fmtKw(c.kw) + " kW" : "" : c.amps > 0f ? fmtKw(c.amps) + " A" : "";
+        return v.isEmpty() && o.isEmpty() ? tr("กำลังไฟ", "Power") : v + (v.isEmpty() || o.isEmpty() ? "" : " · ") + o;
     }
 
     static String chargeMax(Charge c) {
-        return "สูงสุด " + Math.round(c.max()) + (c.dc ? " kW" : " A");
+        return c.dc ? tr("สูงสุด ", "Max ") + Math.round(CHARGE_MAX_DC_KW) + " kW" : c.limit > 0f ? tr("จำกัดไว้ ", "Limit ") + Math.round(c.limit) + " A" : "";
+    }
+
+    static String chargeLeft(int min) {
+        return min <= 0 ? "" : tr("เต็มใน ", "Full in ") + (min >= 60 ? min / 60 + tr(" ชม. ", " h ") : "") + (min % 60 > 0 || min < 60 ? min % 60 + tr(" นาที", " min") : "");
     }
 
     // ---------- 4G and Wi-Fi level ----------
@@ -146,15 +169,15 @@ public final class Logic {
 
     /** type = Android network type number as the car's TBox app stores it. */
     static String netName(String type) {
-        return "13".equals(type) ? "4G" : "3".equals(type) ? "3G" : "4".equals(type) ? "2G" : "เน็ตซิม";
+        return "13".equals(type) ? "4G" : "3".equals(type) ? "3G" : "4".equals(type) ? "2G" : tr("เน็ตซิม", "SIM");
     }
 
     static String cellText(int level) {
-        return level < 0 ? "--" : new String[] {"ไม่มีสัญญาณ", "อ่อน", "พอใช้", "ดี", "แรงมาก"}[level];
+        return level < 0 ? "--" : new String[] {tr("ไม่มีสัญญาณ", "No signal"), tr("อ่อน", "Weak"), tr("พอใช้", "Fair"), tr("ดี", "Good"), tr("แรงมาก", "Excellent")}[level];
     }
 
     static String wifiText(int state) {
-        return state >= 0 ? "ต่อแล้ว" : state == WIFI_HOTSPOT ? "Hotspot" : state == WIFI_NONE ? "ไม่ได้ต่อ" : "ปิดอยู่";
+        return state >= 0 ? tr("ต่อแล้ว", "Connected") : state == WIFI_HOTSPOT ? "Hotspot" : state == WIFI_NONE ? tr("ไม่ได้ต่อ", "Not connected") : tr("ปิดอยู่", "Off");
     }
 
     /** csq = 0..31 as modules report it (3GPP 27.007); anything else = not known. */
@@ -173,16 +196,21 @@ public final class Logic {
         float speed = Float.NaN;
         int gear = -1, mode = -1, regen = -1;
         Charge charge;
+        /** The page would look the same. */
+        boolean same(Live o) {
+            return o != null && Float.compare(speed, o.speed) == 0 && gear == o.gear && mode == o.mode && regen == o.regen
+                    && (charge == null ? o.charge == null : charge.same(o.charge));
+        }
     }
 
-    /** SIM build: 80 s cycle of 20 s phases: drive (D, 0..80 km/h), park (P), AC 28 A, DC 52 kW. */
+    /** SIM build: 80 s cycle of 20 s phases: drive (D, 0..80 km/h), park (P), AC as measured in the car, DC 52 kW. */
     static Live sim(int t) {
         Live l = new Live();
         int phase = (t / 20) % 4, s = t % 20;
         l.gear = phase == 0 ? 3 : 0;
         l.speed = phase == 0 ? (s <= 10 ? s : 20 - s) * 8f : 0f;
-        l.charge = charge(Float.NaN, Float.NaN, Float.NaN, Float.NaN, Float.NaN, phase == 2 ? 80f : 15f, l.gear, l.speed,
-                phase == 2 ? -28f * AC_VOLT / 1000f : phase == 3 ? -52f : Float.NaN);
+        l.charge = phase == 2 ? charge(2.3f, 0f, 12.6f, 188f, 13f, 839f, l.gear, l.speed, Float.NaN)
+                : phase == 3 ? charge(0f, 52f, Float.NaN, Float.NaN, 13f, 15f, l.gear, l.speed, Float.NaN) : null;
         return l;
     }
 
@@ -223,8 +251,25 @@ public final class Logic {
     // ---- YouTube Music / YouTube bridge into the car's media center ----
     static final String YTM_PKG = "app.revanced.android.apps.youtube.music", YT_PKG = "app.morphe.android.youtube";
 
+    /** The apps used for "ytm" (music) and "yt" (video), null = none installed. Set by Apps.sync(). */
+    static volatile String music = YTM_PKG, video = YT_PKG, musicName = "YouTube Music", videoName = "YouTube";
+
+    /** The user's choice if it can be started, else the first known app that can, else null. */
+    static String firstOf(String chosen, String[] known, java.util.function.Predicate<String> ok) {
+        if (chosen != null && ok.test(chosen)) return chosen;
+        for (String p : known) if (ok.test(p)) return p;
+        return null;
+    }
+    /** The car's own media and phone-link apps: never the music or video app, they are sources of their own. */
+    static boolean carApp(String pkg) {
+        for (String p : new String[] {"com.flyme.", "com.geely.", "com.ecarx.", "ecarx.", "com.njda.", "com.android.bluetooth"}) if (pkg.startsWith(p)) return true;
+        return false;
+    }
+
     /** The media center reporting one of our own published clients, not a car source. */
-    static boolean ownInfo(String pkg) { return YTM_PKG.equals(pkg) || YT_PKG.equals(pkg); }
+    static boolean ownInfo(String pkg) { return pkg != null && (pkg.equals(music) || pkg.equals(video) || bridged.contains(pkg)); }
+    /** Every app YtmBridge publishes. Replaced, never changed: read from any thread. */
+    static volatile java.util.Set<String> bridged = java.util.Collections.emptySet();
 
     /** When to take media-center focus, one per bridged app. States are android.media.session.PlaybackState values. */
     static final class Focus {
@@ -289,33 +334,37 @@ public final class Logic {
 
     static String sourceForPackage(String pkg, String lastPicked) {
         if (pkg == null) return "other";
+        if (pkg.equals(music)) return "ytm";
+        if (pkg.equals(video)) return "yt";
         switch (pkg) {
             case AA_PKG: return "aa";
             case CARPLAY_PKG: return "cp";
-            case "app.revanced.android.apps.youtube.music": return "ytm";
             case "com.android.bluetooth":
             case "com.flyme.auto.localmusic.bluetooth": return "bt";
             case "com.flyme.auto.localmusic.radio": return "fm";
             case "com.flyme.auto.localmusic.usb": return "usb";
             case "ecarx.xsf.mediacenter":
                 return ("fm".equals(lastPicked) || "usb".equals(lastPicked) || "bt".equals(lastPicked)) ? lastPicked : "car";
-            default: return !pkg.contains("youtube") ? "other" : pkg.contains("music") ? "ytm" : "yt";
+            default: // another YouTube build counts as ours, unless the user chose a different kind of app
+                boolean m = pkg.contains("music");
+                String mine = m ? music : video;
+                return !pkg.contains("youtube") || mine != null && !mine.contains("youtube") ? "other" : m ? "ytm" : "yt";
         }
     }
 
     static String label(String key) {
         switch (key) {
-            case "fm": return "วิทยุ FM";
-            case "am": return "วิทยุ AM";
-            case "dab": return "วิทยุ DAB";
+            case "fm": return tr("วิทยุ FM", "FM radio");
+            case "am": return tr("วิทยุ AM", "AM radio");
+            case "dab": return tr("วิทยุ DAB", "DAB radio");
             case "bt": return "Bluetooth";
             case "usb": return "USB";
-            case "ytm": return "YouTube Music";
-            case "yt": return "YouTube";
+            case "ytm": return musicName;
+            case "yt": return videoName;
             case "aa": return "Android Auto";
             case "cp": return "CarPlay";
-            case "car": return "สื่อในรถ";
-            default: return "กำลังเล่น";
+            case "car": return tr("สื่อในรถ", "Car media");
+            default: return tr("กำลังเล่น", "Now playing");
         }
     }
 
@@ -430,6 +479,16 @@ public final class Logic {
         t -= toEnd;
         if (t < MARQUEE_HOLD_END_MS) return end;
         return end + (t - MARQUEE_HOLD_END_MS) * pxPerS / 1000f;
+    }
+
+    /** How long the title still stands still, 0 = it moves now. */
+    static long marqueeHold(long ms, float textW, float viewW, float gap, float pxPerS) {
+        float end = textW - viewW;
+        long toEnd = (long) (end / pxPerS * 1000), toWrap = (long) ((textW + gap - end) / pxPerS * 1000);
+        long t = ms % (MARQUEE_HOLD_START_MS + toEnd + MARQUEE_HOLD_END_MS + toWrap);
+        if (t < MARQUEE_HOLD_START_MS) return MARQUEE_HOLD_START_MS - t;
+        t -= MARQUEE_HOLD_START_MS + toEnd;
+        return t >= 0 && t < MARQUEE_HOLD_END_MS ? MARQUEE_HOLD_END_MS - t : 0;
     }
 
     static String fmtTime(long ms) {
@@ -548,6 +607,18 @@ public final class Logic {
         assert !exFallback(true, true, true, true) && exFallback(false, true, true, false) && exFallback(true, false, false, false)
                 && exFallback(false, true, false, true) && !exFallback(false, true, false, false);
         assert "ytm".equals(sourceForPackage("app.revanced.android.apps.youtube.music", null));
+        String[] kn = {"a", "b"};
+        assert "x".equals(firstOf("x", kn, p -> true)) && "b".equals(firstOf("x", kn, "b"::equals)) && "a".equals(firstOf(null, kn, p -> true)) && firstOf("x", kn, p -> false) == null;
+        music = "com.spotify.music"; video = null; // another music app, no video app
+        assert "ytm".equals(sourceForPackage("com.spotify.music", null)) && "other".equals(sourceForPackage(YTM_PKG, null)) && "yt".equals(sourceForPackage(YT_PKG, null));
+        assert ownInfo("com.spotify.music") && !ownInfo(YTM_PKG) && !ownInfo(null);
+        bridged = java.util.Collections.singleton("com.example.player"); // any other app that has played
+        assert ownInfo("com.example.player") && "other".equals(sourceForPackage("com.example.player", null)) && !ownInfo("com.flyme.auto.localmusic.radio");
+        bridged = java.util.Collections.emptySet();
+        music = video = YT_PKG; // one app for both: music
+        assert "ytm".equals(sourceForPackage(YT_PKG, null));
+        music = YTM_PKG;
+        assert carApp("com.flyme.auto.localmusic.radio") && carApp("com.geely.dab") && !carApp(YTM_PKG) && !carApp("com.spotify.music");
         assert "bt".equals(sourceForPackage("com.android.bluetooth", null));
         assert "bt".equals(sourceForPackage("com.flyme.auto.localmusic.bluetooth", null));
         assert "fm".equals(sourceForPackage("com.flyme.auto.localmusic.radio", null));
@@ -622,42 +693,40 @@ public final class Logic {
         assert useEcarx(false, false, 9, 3, false) && !useEcarx(false, false, 3, 9, true) && !useEcarx(false, false, 0, 9, true);
         assert connState("connected") == Boolean.TRUE && connState("disconnected") == Boolean.FALSE;
         assert connState(null) == null && connState("") == null && connState("x") == null;
+        assert !english("auto", "th") && english("auto", "en") && english("auto", "zh") && !english("th", "en") && english("en", "th");
+        en = true;
+        assert "Full in 13 h 59 min".equals(chargeLeft(839)) && "Limit 13 A".equals(chargeMax(new Charge(false, 12.6f, 195f, 2.4f, 13f, 839f))) && "Not connected".equals(wifiText(WIFI_NONE));
+        en = false;
         assert darkTheme("auto", 32) && !darkTheme("auto", 16) && darkTheme("auto", 0) && !darkTheme("day", 32) && darkTheme("night", 16);
         assert gearIndex(nan, nan, 4) == 0 && gearIndex(nan, nan, 1) == 2 && gearIndex(nan, nan, 8) == 3 && gearIndex(nan, nan, 2) == 1;
         assert gearIndex(4, 1, nan) == 0 && gearIndex(4, 4, nan) == 3 && gearIndex(1, 1, nan) == 0 && gearIndex(8, 4, nan) == 3 && gearIndex(0, nan, 4) == 0 && gearIndex(nan, 1, nan) == 0;
         assert gearIndex(nan, nan, nan) == -1 && gearIndex(nan, nan, 3) == -1;
         assert levelIndex(1) == 0 && levelIndex(3) == 2 && levelIndex(0) == -1 && levelIndex(4) == -1 && levelIndex(nan) == -1;
-        // shortcut heuristic (state unreadable)
-        Charge c = charge(nan, nan, nan, nan, nan, nan, 0, 0f, -6.16f);
-        assert c != null && !c.dc && Math.round(c.value) == 28 && c.fullMin == -1 && "28".equals(chargeValue(c)) && "สูงสุด 32 A".equals(chargeMax(c));
-        c = charge(nan, nan, nan, nan, nan, 15f, 0, 0.4f, -52f);
-        assert c != null && c.dc && c.value == 52f && c.fullMin == 15 && "52.0".equals(chargeValue(c)) && "สูงสุด 70 kW".equals(chargeMax(c));
-        assert c.fraction() == 52f / 70f && new Charge(true, 90, 90, -1).fraction() == 1f;
-        assert charge(nan, nan, nan, nan, nan, nan, 3, 0f, -10f) == null;   // D
-        assert charge(nan, nan, nan, nan, nan, nan, 0, 5f, -10f) == null;   // moving
-        assert charge(nan, nan, nan, nan, nan, nan, -1, nan, -10f) == null; // not provably parked
-        assert charge(nan, nan, nan, nan, nan, nan, -1, 0f, -10f) != null;  // gear unreadable but standing
-        assert charge(nan, nan, nan, nan, nan, nan, 0, 0f, -0.4f) == null && charge(nan, nan, nan, nan, nan, nan, 0, 0f, 3f) == null;
-        // real ECARX ids: acPwr, dcPwr, dchaA, acA, rateMw
-        c = charge(3.3f, nan, nan, nan, nan, nan, 0, 0f, nan);   // AC 3.3 kW -> 15 A
-        assert c != null && !c.dc && Math.round(c.value) == 15 && c.fullMin == -1;
-        c = charge(3300, nan, nan, 16, nan, nan, 0, 0f, nan);   // W unit, measured amps win
-        assert c != null && !c.dc && c.value == 16f && Math.abs(c.kw - 3.52f) < 0.01f;
-        c = charge(nan, nan, 12, nan, nan, nan, 0, 0f, nan);    // DCHA current only
-        assert c != null && !c.dc && c.value == 12f;
-        c = charge(nan, 48, nan, nan, nan, 30, -1, 0f, nan);    // DC 48 kW
-        assert c != null && c.dc && c.value == 48f && c.fullMin == 30;
-        c = charge(nan, 48000, nan, nan, nan, nan, 0, nan, nan); // DC in W
-        assert c != null && c.dc && c.value == 48f;
-        c = charge(nan, nan, nan, nan, 5e6f, nan, 0, 0f, nan);  // 5 kW into the pack by rate
-        assert c != null && !c.dc && Math.round(c.value) == 23;
-        c = charge(nan, nan, nan, nan, nan, nan, 0, 0f, -30f);  // > 7.5 kW from pack power = DC
-        assert c != null && c.dc && c.value == 30f;
-        assert charge(0, 0, 0.3f, 0, 0, nan, 0, 0f, 0f) == null && charge(3.3f, nan, nan, nan, nan, nan, 3, 0f, nan) == null;
+        // charging: the values the car sent on 2026-12-30, its own page said 12.6 A, 195.2 V, 2.4 kW, limit 13 A, 13 h 59 min
+        Charge c = charge(2.4f, 0, 12.6f, 195.2f, 13, 839, 0, 0f, nan);
+        assert !c.dc && c.amps == 12.6f && c.kw == 2.4f && c.limit == 13f && "12.6".equals(chargeValue(c)) && "195 V · 2.4 kW".equals(chargeDetail(c));
+        assert "จำกัดไว้ 13 A".equals(chargeMax(c)) && "เต็มใน 13 ชม. 59 นาที".equals(chargeLeft(c.fullMin)) && Math.abs(c.fraction() - 12.6f / 13f) < 0.001f;
+        assert "เต็มใน 2 ชม. ".equals(chargeLeft(120)) && "เต็มใน 45 นาที".equals(chargeLeft(45)) && "".equals(chargeLeft(0));
+        assert c.same(charge(2.4f, 0, 12.61f, 195.4f, 13, 839, 0, 0f, nan)) && !c.same(charge(2.4f, 0, 12.6f, 188f, 13, 839, 0, 0f, nan));
+        c = charge(nan, nan, nan, nan, 13, nan, 0, 0f, nan);     // only the limit setting: not charging
+        assert c == null && charge(nan, nan, 0f, 0f, 13, 839, 0, 0f, nan) == null;
+        assert charge(2.3f, 0, 0f, 0f, 13, 839, 0, 0f, nan) == null; // unplugged, last AC power still there
+        assert charge(3.2f, 0, 15f, 218.3f, 16, 0, 0, 0f, nan) == null && charge(3.2f, 0, 15f, 218.3f, 16, 1, 0, 0f, nan) != null; // full, read in the car on 2026-12-31
+        assert charge(nan, 48000, nan, nan, 13, 0, 0, 0f, nan) != null; // DC: not known whether the car sends a time
+        c = charge(2.3f, nan, nan, nan, nan, nan, 0, 0f, nan);   // no amps: kW is the big number, nothing is guessed
+        assert !c.dc && "2.3".equals(chargeValue(c)) && !c.showAmps() && "กำลังไฟ".equals(chargeDetail(c)) && "".equals(chargeMax(c)) && c.fullMin == 0;
+        c = charge(nan, 48000, nan, nan, 13, 30, -1, 0f, nan);   // DC in W
+        assert c.dc && c.kw == 48f && c.limit == 0f && c.fullMin == 30 && "48.0".equals(chargeValue(c)) && "สูงสุด 70 kW".equals(chargeMax(c)) && c.fraction() == 48f / 70f;
+        c = charge(nan, nan, 120, 350, nan, 65535, 0, 0f, nan);  // 42 kW by amps and volts = DC; an invalid time is dropped
+        assert c.dc && c.kw == 42f && "350 V · 120.0 A".equals(chargeDetail(c)) && c.fullMin == 0;
+        c = charge(nan, nan, nan, nan, nan, nan, 0, 0f, -30f);   // pack power only
+        assert c.dc && c.kw == 30f && charge(nan, nan, nan, nan, nan, nan, -1, 0f, -10f) != null; // gear unreadable but standing
+        assert charge(nan, nan, 12, 188, nan, nan, 3, 0f, nan) == null && charge(nan, nan, 12, 188, nan, nan, 0, 5f, nan) == null  // D, moving
+                && charge(nan, nan, 12, 188, nan, nan, -1, nan, nan) == null && charge(0, 0, 0.3f, 188, 0, nan, 0, 0f, -0.4f) == null; // not provably parked, no current
         Live l0 = sim(0), l5 = sim(5), l25 = sim(25), l45 = sim(45), l65 = sim(65), l80 = sim(80);
         assert l0.gear == 3 && l0.speed == 0f && l5.speed == 40f && l0.charge == null;
         assert l25.gear == 0 && l25.speed == 0f && l25.charge == null;
-        assert l45.charge != null && !l45.charge.dc && "28".equals(chargeValue(l45.charge)) && l45.charge.fullMin == 80;
+        assert l45.charge != null && !l45.charge.dc && "12.6".equals(chargeValue(l45.charge)) && l45.charge.fullMin == 839;
         assert l65.charge != null && l65.charge.dc && "52.0".equals(chargeValue(l65.charge)) && l65.charge.fullMin == 15;
         assert l80.gear == 3 && l80.charge == null;
         assert trips(0, 0, 1_800_000_000_000L) == 1 && trips(1, 1000, 601_000) == 2 && trips(2, 1000, 601_001) == 1 && trips(2, 5000, 4999) == 1;
@@ -687,6 +756,17 @@ public final class Logic {
         assert sp.shown(50f, 924f) == 51f; // IPK before the first sample with perf
         sp.sample(nan);
         assert sp.shown(50f, 924f) == 51f;
+        Live la = new Live(), lb = new Live();
+        assert la.same(lb) && !la.same(null); // NaN speed included
+        lb.speed = 85f;
+        assert !la.same(lb);
+        la.speed = 85f;
+        la.charge = new Charge(true, 0f, 0f, 50f, 0f, 30);
+        assert !la.same(lb) && !lb.same(la);
+        lb.charge = new Charge(true, 0f, 0f, 50f, 0f, 30);
+        assert la.same(lb);
+        lb.charge = new Charge(true, 0f, 0f, 51f, 0f, 30);
+        assert !la.same(lb);
         // marquee: text 500 in 300, gap 48, 40 px/s -> hold 2000, 5000 to the end, hold 1500, 8700 to wrap
         assert marqueeOffset(9999, 300, 300, 48, 40) == 0f && marqueeOffset(9999, 100, 300, 48, 40) == 0f;
         assert marqueeOffset(0, 500, 300, 48, 40) == 0f && marqueeOffset(1999, 500, 300, 48, 40) == 0f;
@@ -698,6 +778,8 @@ public final class Logic {
         for (long t = 1; t < 40000; t++) { // never backwards and no jump except the invisible wrap
             float a0 = marqueeOffset(t - 1, 500, 300, 48, 40), b0 = marqueeOffset(t, 500, 300, 48, 40);
             assert b0 >= a0 && b0 - a0 < 0.1f || b0 == 0f && a0 > 547.9f;
+            long hold = marqueeHold(t - 1, 500, 300, 48, 40); // sleeping that long skips no movement
+            assert hold == 0 || marqueeOffset(t - 1 + hold, 500, 300, 48, 40) == a0 && marqueeHold(t - 1 + hold, 500, 300, 48, 40) == 0;
         }
         System.out.println("Logic OK");
     }

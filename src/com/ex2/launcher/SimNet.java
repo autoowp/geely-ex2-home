@@ -42,7 +42,7 @@ final class SimNet {
 
     // main thread only
     int state = OFF;
-    String error = "";
+    String[] error = {"", ""}; // {Thai, English}
     Map<String, Long> bytes = Collections.emptyMap(); // package -> received this month
     Runnable onChange;
 
@@ -115,30 +115,30 @@ final class SimNet {
         if (before != null) { state = BUSY; changed(); }
         bg.execute(() -> {
             Set<String> gone = new HashSet<>();
-            String err = null;
+            String[] err = null;
             boolean retry = false;
             try {
                 Map<String, Integer> uids = new HashMap<>();
                 for (String p : apps()) { int u = uid(p); if (u > 0) uids.put(p, u); else gone.add(p); }
                 err = apply(uids);
-                retry = NO_SIM.equals(err) || FAILED.equals(err);
+                retry = err == NO_SIM || err == FAILED;
             } catch (Adb.Denied e) {
                 err = DENIED;
             } catch (Throwable t) {
                 Log.w(TAG, "sim net", t);
-                err = "ต่อระบบรถไม่ได้";
+                err = new String[] {"ต่อระบบรถไม่ได้", "could not reach the car's system"};
                 retry = true;
             }
-            final String e = err;
+            final String[] e = err;
             final boolean again = retry;
             main.post(() -> done(before, e, again, gone));
         });
     }
 
-    private static final String UNSUPPORTED = "เครื่องนี้ยังไม่รองรับ", DENIED = "ระบบรถไม่ให้สิทธิ์",
-            NO_SIM = "ไม่พบเน็ตซิมของรถ", FAILED = "รถไม่รับคำสั่ง";
+    private static final String[] UNSUPPORTED = {"เครื่องนี้ยังไม่รองรับ", "this car is not supported yet"}, DENIED = {"ระบบรถไม่ให้สิทธิ์", "the car's system refused"},
+            NO_SIM = {"ไม่พบเน็ตซิมของรถ", "no SIM data in this car"}, FAILED = {"รถไม่รับคำสั่ง", "the car did not accept the command"};
     /** Makes the firewall match; returns what went wrong or null. */
-    private String apply(Map<String, Integer> uids) throws Exception {
+    private String[] apply(Map<String, Integer> uids) throws Exception {
         int port = port();
         String now = Adb.exec(port, Logic.SIM_PROBE);
         if (!Logic.simRoot(now)) return DENIED;
@@ -167,19 +167,19 @@ final class SimNet {
         return iface == null ? UNSUPPORTED : iface.isEmpty() ? NO_SIM : null;
     }
 
-    private void done(Set<String> before, String err, boolean retry, Set<String> gone) {
+    private void done(Set<String> before, String[] err, boolean retry, Set<String> gone) {
         if (before == null && state == BUSY) return; // the user moved a switch meanwhile: that run reports
         Set<String> a = apps();
         if (a.removeAll(gone)) put(APPS, a);
         if (err == null) state = a.isEmpty() ? OFF : ON;
         else {
-            Log.w(TAG, "sim net: " + err);
+            Log.w(TAG, "sim net: " + err[1]);
             state = ERROR;
             error = err;
             if (before != null && !before.containsAll(a)) { // switched on: back off, what the switches show = what will happen
                 before.removeAll(gone);
                 put(APPS, before);
-            } else if (before != null) error += " (รีสตาร์ตจอรถเพื่อปิดให้แน่ใจ)"; // the rule does not survive a reboot
+            } else if (before != null) error = new String[] {err[0] + " (รีสตาร์ตจอรถเพื่อปิดให้แน่ใจ)", err[1] + " (restart the screen to be sure it is off)"}; // the rule does not survive a reboot
             if (retry && --triesLeft > 0) main.postDelayed(check, RETRY_MS);
         }
         changed();

@@ -52,7 +52,8 @@ final class TitleView extends TextView {
         float textW = full.getLineWidth(0);
         if (textW <= w) { super.onDraw(c); return; }
         float d = getResources().getDisplayMetrics().density, gap = GAP_DP * d;
-        float off = Logic.marqueeOffset(SystemClock.uptimeMillis() - start, textW, w, gap, DP_PER_S * d);
+        long t = SystemClock.uptimeMillis() - start, hold = Logic.marqueeHold(t, textW, w, gap, DP_PER_S * d);
+        float off = Logic.marqueeOffset(t, textW, w, gap, DP_PER_S * d);
         getPaint().setColor(getCurrentTextColor());
         c.save();
         c.clipRect(left, 0, left + w, getHeight());
@@ -61,6 +62,7 @@ final class TitleView extends TextView {
         c.translate(textW + gap, 0);
         full.draw(c); // the start follows the tail
         c.restore();
-        postInvalidateOnAnimation();
+        if (hold > 0) postInvalidateDelayed(hold);
+        else postInvalidateOnAnimation();
     }
 }

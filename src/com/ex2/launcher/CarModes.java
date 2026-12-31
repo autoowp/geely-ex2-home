@@ -20,10 +20,9 @@ final class CarModes {
     private static final int[][] VALS = {{570491137, 570491138, 570491139}, {537003265, 537003266, 537003267}}; // adapt values per index
     private static final long REREAD_MS = 800;
 
-    // Power functions resolved through the wrapper (direct HAL reads stay 0). Index = P_* below.
-    static final int P_DIS = 0, P_CHG = 1, P_AC = 6, P_DC = 7, P_DC2 = 8, P_WI = 9;
-    private static final int[] PW = {606099200, 606098432, 606108928, 606110208, 570622217, 604045568,
-        559939983, 559939984, 606105856, 605291008, 605290752}; // dis, chg, drive%, recovery, propulsion, flow, ac, dc, dc2, workI, workV
+    // Power functions for the charging display, resolved through the wrapper (direct HAL reads stay 0). Index = P_* below.
+    static final int P_DIS = 0, P_CHG = 1, P_AC = 2, P_DC = 3, P_DC2 = 4;
+    private static final int[] PW = {606099200, 606098432, 559939983, 559939984, 606105856}; // dis, chg, ac, dc, dc2
     private final int[] pwPid = new int[PW.length]; // 0 = unresolved
     private final Object[] pwObj = new Object[PW.length];
     private final float[] pwRaw = nans(), pwAdapt = nans();
@@ -109,7 +108,6 @@ final class CarModes {
                         catch (Throwable t) { Log.w(TAG, "pw register " + PW[k], t); }
                     }
                     pwUpdate(k, readNum(m, pwPid[k]));
-                    Log.i(TAG, "pw func=" + PW[k] + " pid=0x" + Integer.toHexString(pwPid[k]) + " raw=" + pwRaw[k] + " adapt=" + pwAdapt[k]);
                 } catch (Throwable t) { Log.w(TAG, "pw func=" + PW[k] + " unresolved", t); }
             }
         } catch (ClassNotFoundException e) {
@@ -153,17 +151,15 @@ final class CarModes {
         } catch (Throwable t) { pwAdapt[k] = Float.NaN; }
     }
 
-    /** Poll thread: re-read every resolved power function; returns " f<id>=raw/adapt ..." for the raw log line. */
-    String pollPower() {
+    /** Poll thread: re-read every resolved power function; adds " f<id>=raw/adapt ..." to the raw log line, if there is one. */
+    void pollPower(StringBuilder sb) {
         Object m = mgr;
-        StringBuilder sb = new StringBuilder();
-        if (m == null) return "";
+        if (m == null) return;
         for (int k = 0; k < PW.length; k++) {
             if (pwObj[k] == null) continue;
             pwUpdate(k, readNum(m, pwPid[k]));
-            sb.append(" f").append(PW[k]).append('=').append(pwRaw[k]).append('/').append(pwAdapt[k]);
+            if (sb != null) sb.append(" f").append(PW[k]).append('=').append(pwRaw[k]).append('/').append(pwAdapt[k]);
         }
-        return sb.toString();
     }
 
     private void onEvent(Object ev) {
